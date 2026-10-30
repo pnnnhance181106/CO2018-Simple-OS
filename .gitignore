@@ -1,0 +1,26 @@
+# Compiled object files
+obj/
+*.o
+
+# Executables
+/os
+/mem
+/sched
+/pdg
+/dma_testbench
+
+# Generated runtime files
+*.vcd
+src/*.lst
+/syscalltbl.lst
+
+# Editor and system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.swp
+*.tmp
+*~

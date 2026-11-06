@@ -38,7 +38,7 @@ int queue_empty(void) {
 void init_scheduler(void) {
 #ifdef MLQ_SCHED
     int i ;
-
+	curr_prio = 0;
 	for (i = 0; i < MAX_PRIO; i ++) {
 		mlq_ready_queue[i].size = 0;
 		slot[i] = MAX_PRIO - i; 
@@ -88,18 +88,16 @@ struct pcb_t *get_mlq_proc(void)
         return proc;
 }
 
+//nhan con tro pcb cua proc vua het time slice, dua lai vao ready queue
 void put_mlq_proc(struct pcb_t * proc) {
-	proc->krnl->ready_queue = &ready_queue;
-	proc->krnl->mlq_ready_queue = mlq_ready_queue;
-	proc->krnl->running_list = &running_list;
-
-	/* TODO: put running proc to running_list 
-	 *       It worth to protect by a mechanism.
-	 * 
-	 */
-
+	
+	proc->krnl->ready_queue = &ready_queue; //truy cap truong ready queue cua kernel
+	proc->krnl->mlq_ready_queue = mlq_ready_queue; //truy cap hang doi uu tien
+	proc->krnl->running_list = &running_list; //truy cap cac proc dang chay
+	
 	pthread_mutex_lock(&queue_lock);
-	enqueue(&mlq_ready_queue[proc->prio], proc);
+	purgequeue(&running_list, proc); //xoa proc dang chay khoi running_list
+	enqueue(&mlq_ready_queue[proc->prio], proc); //them lai proc vao hang doi tuong ung voi muc uu tien cua no
 	pthread_mutex_unlock(&queue_lock);
 }
 
@@ -108,11 +106,6 @@ void add_mlq_proc(struct pcb_t * proc) {
 	proc->krnl->mlq_ready_queue = mlq_ready_queue;
 	proc->krnl->running_list = &running_list;
 
-	/* TODO: put running proc to running_list
-	 *       It worth to protect by a mechanism.
-	 * 
-	 */
-       
 	pthread_mutex_lock(&queue_lock);
 	enqueue(&mlq_ready_queue[proc->prio], proc);
 	pthread_mutex_unlock(&queue_lock);	

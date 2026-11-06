@@ -11,7 +11,7 @@ int empty(struct queue_t *q)
 
 void enqueue(struct queue_t *q, struct pcb_t *proc)
 {
-        if (q == NULL || q -> size == MAX_QUEUE_SIZE || proc == NULL) {
+        if (q == NULL || q -> size >= MAX_QUEUE_SIZE || proc == NULL) {
                 return;
         }
 

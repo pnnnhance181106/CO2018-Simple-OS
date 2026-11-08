@@ -10,28 +10,28 @@
 
 #include "common.h"
 #include "syscall.h"
+#include <errno.h>
+#include <stddef.h>
 
-int libsyscall (struct pcb_t *caller,
-             uint32_t syscall_idx,
-             arg_t a1,
-             arg_t a2,
-             arg_t a3)
+int libsyscall(struct pcb_t *caller,
+               uint32_t syscall_idx,
+               arg_t a1,
+               arg_t a2,
+               arg_t a3)
 {
-   struct sc_regs regs;
+    if (caller == NULL || caller->krnl == NULL) {
+        return -EINVAL;
+    }
 
-	/*
-	 * @bksysnet: Please note that the architecture design of
-	 *            dual spaces does not allow direct access 
-	 *            between kernelspace and userspace
-	 *            libstd routines are  in userspace with 
-	 *            their own PCB struct, vals can be passed
-	 *            through syscall argument but not the PCB struct.
-	 *            This design follows centralized registry as in 
-	 *            ntkernel but it keeps remain in userspace only.
-	 */
-   regs.a1 = a1;
-   regs.a2 = a2;
-   regs.a3 = a3;
+    struct sc_regs regs = {0};
 
-   return _syscall(caller->krnl, caller->pid, syscall_idx, &regs);
+    regs.a1 = a1;
+    regs.a2 = a2;
+    regs.a3 = a3;
+    regs.orig_ax = syscall_idx;
+
+    return _syscall(caller->krnl,
+                    caller->pid,
+                    syscall_idx,
+                    &regs);
 }

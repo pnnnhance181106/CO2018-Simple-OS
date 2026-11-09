@@ -81,6 +81,14 @@ HEADER = $(wildcard $(INCLUDE)/*.h)
 all: os
 #mem sched os
 
+.PHONY: test-region
+test-region: $(OBJ)
+	$(CC) $(INC) -std=gnu11 -g -ffunction-sections -fdata-sections \
+		src/libmem.c src/mm-vm.c tests/test_vm_region_list.c \
+		-Wl,--gc-sections $(LIB) \
+		-o $(OBJ)/test_vm_region_list
+	./$(OBJ)/test_vm_region_list
+
 # Just compile memory management modules
 mem: $(MEM_OBJ)
 	$(MAKE) $(LFLAGS) $(MEM_OBJ) -o mem $(LIB)
@@ -133,5 +141,5 @@ $(OBJ):
 
 clean:
 	rm -f $(SRC)/*.lst
-	rm -f $(OBJ)/*.o os sched mem pdg dma_testbench *.vcd
+	rm -f $(OBJ)/*.o $(OBJ)/test_vm_region_list $(OBJ)/test_vm_region_list.exe os sched mem pdg dma_testbench *.vcd
 	rm -rf $(OBJ)

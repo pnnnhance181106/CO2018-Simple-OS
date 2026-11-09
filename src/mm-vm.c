@@ -27,23 +27,18 @@
  */
 struct vm_area_struct *get_vma_by_num(struct mm_struct *mm, int vmaid)
 {
-  struct vm_area_struct *pvma = mm->mmap;
-
-  if (mm->mmap == NULL)
+  if (mm == NULL || vmaid < 0)
     return NULL;
 
-  int vmait = pvma->vm_id;
-
-  while (vmait < vmaid)
+  struct vm_area_struct *pvma = mm->mmap;
+  while (pvma != NULL)
   {
-    if (pvma == NULL)
-      return NULL;
-
+    if (pvma->vm_id == (unsigned long)vmaid)
+      return pvma;
     pvma = pvma->vm_next;
-    vmait = pvma->vm_id;
   }
 
-  return pvma;
+  return NULL;
 }
 
 int __mm_swap_page(struct pcb_t *caller, addr_t vicfpn , addr_t swpfpn)

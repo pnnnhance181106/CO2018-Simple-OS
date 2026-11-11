@@ -1,17 +1,57 @@
 #include "mm.h"
 #include "syscall.h"
+#include "libmem.h"
+#include "queue.h"
+#ifdef MM64
+#include "mm64.h"
+#define TEST_PAGE_SIZE PAGING64_PAGESZ
+#else
+#define TEST_PAGE_SIZE PAGING_PAGESZ
+#endif
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 
-int _syscall(struct krnl_t *krnl, uint32_t pid, uint32_t nr, struct sc_regs *regs)
+static addr_t mapping_result;
+static addr_t mapped_start;
+static int mapped_pages;
+static int mapping_calls;
+
+addr_t vm_map_ram(struct pcb_t *caller, addr_t start, addr_t end, addr_t mapstart,
+                  int pages, struct vm_rg_struct *region)
 {
-  (void)krnl;
-  (void)pid;
-  (void)nr;
-  (void)regs;
-  assert(!"region reuse test must not need to grow the VMA");
-  return -1;
+  (void)caller;
+  (void)start;
+  (void)end;
+  (void)region;
+  mapping_calls++;
+  mapped_start = mapstart;
+  mapped_pages = pages;
+  return mapping_result;
+}
+
+int vmap_pgd_memset(struct pcb_t *caller, addr_t addr, int pgnum)
+{
+  (void)caller;
+  (void)addr;
+  (void)pgnum;
+  return 0;
+}
+
+int MEMPHY_read(struct memphy_struct *mp, addr_t addr, BYTE *value)
+{
+  (void)mp;
+  (void)addr;
+  (void)value;
+  return 0;
+}
+
+int MEMPHY_write(struct memphy_struct *mp, addr_t addr, BYTE value)
+{
+  (void)mp;
+  (void)addr;
+  (void)value;
+  return 0;
 }
 
 int print_pgtbl(struct pcb_t *caller, addr_t start, addr_t end)
@@ -276,6 +316,103 @@ static void test_alloc_rejects_used_id_and_missing_vma(void)
   release_region_list(vma.vm_freerg_list);
 }
 
+static void test_brk_region_and_vma_growth(void)
+{
+  struct mm_struct mm;
+  struct vm_area_struct vma;
+  struct pcb_t caller;
+  struct vm_rg_struct *region;
+
+  init_fixture(&mm, &vma, &caller);
+  vma.vm_end = TEST_PAGE_SIZE;
+  vma.sbrk = TEST_PAGE_SIZE - 6;
+
+  region = get_vm_area_node_at_brk(&caller, 0, 10);
+  assert(region != NULL);
+  assert(region->rg_start == TEST_PAGE_SIZE - 6);
+  assert(region->rg_end == TEST_PAGE_SIZE + 4);
+  assert(vma.sbrk == TEST_PAGE_SIZE - 6);
+  assert(vma.vm_end == TEST_PAGE_SIZE);
+  free(region);
+
+  mapping_calls = 0;
+  mapping_result = 0;
+  assert(inc_vma_limit(&caller, 0, 4) == 0);
+  assert(vma.sbrk == TEST_PAGE_SIZE - 2);
+  assert(vma.vm_end == TEST_PAGE_SIZE);
+  assert(mapping_calls == 0);
+
+  assert(inc_vma_limit(&caller, 0, 4) == 0);
+  assert(vma.sbrk == TEST_PAGE_SIZE + 2);
+  assert(vma.vm_end == 2 * TEST_PAGE_SIZE);
+  assert(mapping_calls == 1);
+  assert(mapped_start == TEST_PAGE_SIZE);
+  assert(mapped_pages == 1);
+}
+
+static void test_vma_growth_failure_preserves_breaks(void)
+{
+  struct mm_struct mm;
+  struct vm_area_struct vma;
+  struct pcb_t caller;
+
+  init_fixture(&mm, &vma, &caller);
+  vma.vm_end = TEST_PAGE_SIZE;
+  vma.sbrk = TEST_PAGE_SIZE - 2;
+  mapping_result = (addr_t)-1;
+  mapping_calls = 0;
+
+  assert(inc_vma_limit(&caller, 0, 4) == -1);
+  assert(vma.sbrk == TEST_PAGE_SIZE - 2);
+  assert(vma.vm_end == TEST_PAGE_SIZE);
+  assert(mapping_calls == 1);
+}
+
+static void test_alloc_growth_updates_symbol_after_syscall(void)
+{
+  struct mm_struct mm;
+  struct vm_area_struct vma;
+  struct pcb_t caller;
+  struct pcb_t decoy;
+  struct mm_struct decoy_mm;
+  struct vm_area_struct decoy_vma;
+  struct krnl_t kernel = {0};
+  struct queue_t running = {0};
+  struct queue_t mlq_ready[MAX_PRIO] = {0};
+  addr_t address = 0;
+  addr_t expected_vm_end =
+      (3000 / TEST_PAGE_SIZE + (3000 % TEST_PAGE_SIZE != 0)) * TEST_PAGE_SIZE;
+
+  init_fixture(&mm, &vma, &caller);
+  init_fixture(&decoy_mm, &decoy_vma, &decoy);
+  decoy.pid = 41;
+  caller.pid = 42;
+  caller.krnl = &kernel;
+  decoy.krnl = &kernel;
+  kernel.running_list = &running;
+  kernel.mlq_ready_queue = mlq_ready;
+  running.proc[0] = &caller;
+  running.size = 1;
+  mlq_ready[0].proc[0] = &decoy;
+  mlq_ready[0].size = 1;
+
+  mapping_result = (addr_t)-1;
+  assert(__alloc(&caller, 0, 5, 3000, &address) == -1);
+  assert(mm.symrgtbl[5].rg_start == 0 && mm.symrgtbl[5].rg_end == 0);
+  assert(vma.sbrk == 0 && vma.vm_end == 0);
+
+  mapping_result = 0;
+  assert(__alloc(&caller, 0, 5, 3000, &address) == 0);
+  assert(address == 0);
+  assert(mm.symrgtbl[5].rg_start == 0);
+  assert(mm.symrgtbl[5].rg_end == 3000);
+  assert(vma.sbrk == 3000);
+  assert(vma.vm_end == expected_vm_end);
+  assert(mapped_start == 0);
+  assert(mapped_pages == (int)(expected_vm_end / TEST_PAGE_SIZE));
+  assert(decoy_vma.sbrk == 0 && decoy_vma.vm_end == 0);
+}
+
 int main(void)
 {
   test_symbol_lookup();
@@ -285,6 +422,9 @@ int main(void)
   test_alloc_reuses_free_region();
   test_alloc_free_alloc_reuses_same_region();
   test_alloc_rejects_used_id_and_missing_vma();
+  test_brk_region_and_vma_growth();
+  test_vma_growth_failure_preserves_breaks();
+  test_alloc_growth_updates_symbol_after_syscall();
   puts("VM region list tests passed");
   return 0;
 }

@@ -14,15 +14,160 @@
  */
 
 #include "mm64.h"
+#include <pthread.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
-#include <stdlib.h>
 
 #if defined(MM64)
 
 /*
+ * 64-bit multi-level paging (PGD -> P4D -> PUD -> PMD -> PT), see mm64.h.
+ *
+ * - Every table has 512 entries of 8 bytes (4KB) and is allocated on demand:
+ *   a table exists only when a page below it has been mapped.
+ * - mm->pgd is the root. mm->p4d, pud, pmd and pt keep the first table
+ *   created at their level (they are what print_pgtbl dumps).
+ * - One lock protects every page-table tree and the access statistics.
+ *   Callers may hold other locks (libmem) when they come here, and nothing
+ *   below calls back into them.
+ * - Frames are taken from caller->krnl->mram.
+ */
+
+static pthread_mutex_t mm64_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct mm64_acc_stats mm64_acc;
+
+/* Directory entry <-> next level table */
+#define MM64_TBL(ent) ((uint64_t *)(uintptr_t)(ent))
+#define MM64_ENT(tbl) ((uint64_t)(uintptr_t)(tbl))
+
+/* Bits 0..25 of a PTE: the FPN of a page in RAM or the swap type/offset of a
+ * swapped page (the two share the same bits, Fig 6) */
+#define MM64_PTE_FIELDS_MASK \
+  (PAGING64_PTE_FPN_MASK | PAGING64_PTE_SWPTYP_MASK | PAGING64_PTE_SWPOFF_MASK)
+
+static uint64_t *new_table(void)
+{
+  return (uint64_t *)calloc(PAGING64_PD_ENTRIES, sizeof(uint64_t));
+}
+
+/* A page number must give back a canonical address when shifted */
+static int check_pgn(uint64_t pgn)
+{
+  if (pgn >> (MM64_BITS_PER_LONG - PAGING64_ADDR_PT_SHIFT))
+    return MM64_ERR_NONCANONICAL;
+  if (!paging64_is_canonical(PAGING64_PGN_TO_ADDR(pgn)))
+    return MM64_ERR_NONCANONICAL;
+  return 0;
+}
+
+static struct mm_struct *pick_mm(struct mm_struct *mm, struct pcb_t *caller)
+{
+  if (mm != NULL)
+    return mm;
+  return caller != NULL ? caller->mm : NULL;
+}
+
+/*
+ * walk_locked - find the PTE slot of a page, mm64_lock must be held
+ * @mm     : address space
+ * @pgn    : page number (already checked with check_pgn)
+ * @create : allocate the missing tables (demand allocation)
+ * @ret    : address of the PTE, NULL if a table is missing (no create) or
+ *           if the host is out of memory
+ */
+static uint64_t *walk_locked(struct mm_struct *mm, uint64_t pgn, int create)
+{
+  uint64_t va = PAGING64_PGN_TO_ADDR(pgn);
+  uint64_t idx[PAGING64_LEVELS];
+  uint64_t **first[PAGING64_LEVELS - 1];
+  uint64_t *table;
+  int lvl;
+
+  if (mm == NULL)
+    return NULL;
+
+  idx[0] = PAGING64_ADDR_PGD(va);
+  idx[1] = PAGING64_ADDR_P4D(va);
+  idx[2] = PAGING64_ADDR_PUD(va);
+  idx[3] = PAGING64_ADDR_PMD(va);
+  idx[4] = PAGING64_ADDR_PT(va);
+  first[0] = &mm->p4d;
+  first[1] = &mm->pud;
+  first[2] = &mm->pmd;
+  first[3] = &mm->pt;
+
+  if (mm->pgd == NULL)
+  {
+    if (!create)
+      return NULL;
+    mm->pgd = new_table();
+    if (mm->pgd == NULL)
+      return NULL;
+  }
+
+  table = mm->pgd;
+  for (lvl = 0; lvl < PAGING64_LEVELS - 1; lvl++)
+  {
+    uint64_t *ent = &table[idx[lvl]];
+
+    if (*ent == 0)
+    {
+      uint64_t *next;
+
+      if (!create)
+        return NULL;
+      next = new_table();
+      if (next == NULL)
+        return NULL;
+      *ent = MM64_ENT(next);
+      if (*first[lvl] == NULL)
+        *first[lvl] = next;
+    }
+    table = MM64_TBL(*ent);
+  }
+
+  return &table[idx[PAGING64_LEVELS - 1]];
+}
+
+/* Make a PTE point to a frame in RAM */
+static int pte_make_present(uint64_t *pte, uint64_t fpn)
+{
+  if (fpn > PAGING64_PTE_FPN_MAX)
+    return MM64_ERR_FPN_RANGE;
+
+  PTE64_CLRBIT(*pte, MM64_PTE_FIELDS_MASK); /* drop a stale swap type/offset */
+  PTE64_SETBIT(*pte, PAGING64_PTE_PRESENT_MASK);
+  PTE64_CLRBIT(*pte, PAGING64_PTE_SWAPPED_MASK);
+  PTE64_SETVAL(*pte, fpn, PAGING64_PTE_FPN_MASK, PAGING_PTE_FPN_LOBIT);
+
+  return 0;
+}
+
+/* Make a PTE describe a page that lives in a swap device */
+static int pte_make_swapped(uint64_t *pte, int swptyp, uint64_t swpoff)
+{
+  if (swptyp < 0 ||
+      (uint64_t)swptyp > (PAGING64_PTE_SWPTYP_MASK >> PAGING_PTE_SWPTYP_LOBIT) ||
+      swpoff > (PAGING64_PTE_SWPOFF_MASK >> PAGING_PTE_SWPOFF_LOBIT))
+    return MM64_ERR_FPN_RANGE;
+
+  PTE64_CLRBIT(*pte, MM64_PTE_FIELDS_MASK);
+  PTE64_CLRBIT(*pte, PAGING64_PTE_PRESENT_MASK);
+  PTE64_SETBIT(*pte, PAGING64_PTE_SWAPPED_MASK);
+  PTE64_SETVAL(*pte, swptyp, PAGING64_PTE_SWPTYP_MASK, PAGING_PTE_SWPTYP_LOBIT);
+  PTE64_SETVAL(*pte, swpoff, PAGING64_PTE_SWPOFF_MASK, PAGING_PTE_SWPOFF_LOBIT);
+
+  return 0;
+}
+
+/*
  * init_pte - Initialize PTE entry
+ * @swp != 0 : page swapped out (PRESENT cleared, SWAPPED set, swptyp/swpoff)
+ * @pre != 0 : page in RAM at frame fpn (frame 0 is a valid frame)
+ * otherwise the PTE is left untouched
  */
 int init_pte(addr_t *pte,
              int pre,    // present
@@ -32,28 +177,30 @@ int init_pte(addr_t *pte,
              int swptyp, // swap type
              addr_t swpoff) // swap offset
 {
-  if (pre != 0) {
-    if (swp == 0) { // Non swap ~ page online
-      if (fpn == 0)
-        return -1;  // Invalid setting
+  uint64_t val;
+  int ret;
 
-      /* Valid setting with FPN */
-      SETBIT(*pte, PAGING_PTE_PRESENT_MASK);
-      CLRBIT(*pte, PAGING_PTE_SWAPPED_MASK);
-      CLRBIT(*pte, PAGING_PTE_DIRTY_MASK);
+  if (pte == NULL)
+    return MM64_ERR_INVAL;
 
-      SETVAL(*pte, fpn, PAGING_PTE_FPN_MASK, PAGING_PTE_FPN_LOBIT);
-    }
-    else
-    { // page swapped
-      SETBIT(*pte, PAGING_PTE_PRESENT_MASK);
-      SETBIT(*pte, PAGING_PTE_SWAPPED_MASK);
-      CLRBIT(*pte, PAGING_PTE_DIRTY_MASK);
+  val = *pte;
 
-      SETVAL(*pte, swptyp, PAGING_PTE_SWPTYP_MASK, PAGING_PTE_SWPTYP_LOBIT);
-      SETVAL(*pte, swpoff, PAGING_PTE_SWPOFF_MASK, PAGING_PTE_SWPOFF_LOBIT);
-    }
-  }
+  if (swp != 0)
+    ret = pte_make_swapped(&val, swptyp, swpoff);
+  else if (pre != 0)
+    ret = pte_make_present(&val, fpn);
+  else
+    return 0;
+
+  if (ret != 0)
+    return ret;
+
+  if (drt != 0)
+    PTE64_SETBIT(val, PAGING64_PTE_DIRTY_MASK);
+  else
+    PTE64_CLRBIT(val, PAGING64_PTE_DIRTY_MASK);
+
+  *pte = val;
 
   return 0;
 }
@@ -66,20 +213,22 @@ int init_pte(addr_t *pte,
  * @p4d   : page level directory
  * @pud   : page upper directory
  * @pmd   : page middle directory
- * @pt    : page table 
+ * @pt    : page table
+ * @ret   : 0, or MM64_ERR_NONCANONICAL (the indexes are still returned)
  */
 int get_pd_from_address(addr_t addr, addr_t* pgd, addr_t* p4d, addr_t* pud, addr_t* pmd, addr_t* pt)
 {
+	if (pgd == NULL || p4d == NULL || pud == NULL || pmd == NULL || pt == NULL)
+		return MM64_ERR_INVAL;
+
 	/* Extract page direactories */
-	*pgd = (addr&PAGING64_ADDR_PGD_MASK)>>PAGING64_ADDR_PGD_LOBIT;
-	*p4d = (addr&PAGING64_ADDR_P4D_MASK)>>PAGING64_ADDR_P4D_LOBIT;
-	*pud = (addr&PAGING64_ADDR_PUD_MASK)>>PAGING64_ADDR_PUD_LOBIT;
-	*pmd = (addr&PAGING64_ADDR_PMD_MASK)>>PAGING64_ADDR_PMD_LOBIT;
-	*pt = (addr&PAGING64_ADDR_PT_MASK)>>PAGING64_ADDR_PT_LOBIT;
+	*pgd = PAGING64_ADDR_PGD(addr);
+	*p4d = PAGING64_ADDR_P4D(addr);
+	*pud = PAGING64_ADDR_PUD(addr);
+	*pmd = PAGING64_ADDR_PMD(addr);
+	*pt = PAGING64_ADDR_PT(addr);
 
-	/* TODO: implement the page direactories mapping */
-
-	return 0;
+	return paging64_is_canonical(addr) ? 0 : MM64_ERR_NONCANONICAL;
 }
 
 /*
@@ -89,7 +238,7 @@ int get_pd_from_address(addr_t addr, addr_t* pgd, addr_t* p4d, addr_t* pud, addr
  * @p4d   : page level directory
  * @pud   : page upper directory
  * @pmd   : page middle directory
- * @pt    : page table 
+ * @pt    : page table
  */
 int get_pd_from_pagenum(addr_t pgn, addr_t* pgd, addr_t* p4d, addr_t* pud, addr_t* pmd, addr_t* pt)
 {
@@ -101,165 +250,389 @@ int get_pd_from_pagenum(addr_t pgn, addr_t* pgd, addr_t* p4d, addr_t* pud, addr_
 
 /*
  * pte_set_swap - Set PTE entry for swapped page
- * @pte    : target page table entry (PTE)
+ * @caller : caller, its process address space is used
+ * @pgn    : page number
  * @swptyp : swap type
  * @swpoff : swap offset
  */
 int pte_set_swap(struct pcb_t *caller, addr_t pgn, int swptyp, addr_t swpoff)
 {
-  struct krnl_t *krnl = caller->krnl;
+  struct mm_struct *mm = pick_mm(NULL, caller);
+  uint64_t *pte;
+  int ret;
 
-  addr_t *pte;
-  addr_t pgd=0;
-  addr_t p4d=0;
-  addr_t pud=0;
-  addr_t pmd=0;
-  addr_t pt=0;
-	
-  // dummy pte alloc to avoid runtime error
-  pte = malloc(sizeof(addr_t));
-#ifdef MM64	
-  /* Get value from the system */
-  /* TODO Perform multi-level page mapping */
-  get_pd_from_pagenum(pgn, &pgd, &p4d, &pud, &pmd, &pt);
-  //... krnl->mm->pgd
-  //... krnl->mm->pt
-  //pte = &krnl->mm->pt;
-#else
-  pte = &krnl->mm->pgd[pgn];
-#endif
-	
-  CLRBIT(*pte, PAGING_PTE_PRESENT_MASK);
-  SETBIT(*pte, PAGING_PTE_SWAPPED_MASK);
+  if (mm == NULL)
+    return MM64_ERR_INVAL;
+  ret = check_pgn(pgn);
+  if (ret != 0)
+    return ret;
 
-  SETVAL(*pte, swptyp, PAGING_PTE_SWPTYP_MASK, PAGING_PTE_SWPTYP_LOBIT);
-  SETVAL(*pte, swpoff, PAGING_PTE_SWPOFF_MASK, PAGING_PTE_SWPOFF_LOBIT);
+  pthread_mutex_lock(&mm64_lock);
+  pte = walk_locked(mm, pgn, 1);
+  ret = (pte == NULL) ? MM64_ERR_NOMEM : pte_make_swapped(pte, swptyp, swpoff);
+  pthread_mutex_unlock(&mm64_lock);
 
-  return 0;
+  return ret;
 }
 
 /*
  * pte_set_fpn - Set PTE entry for on-line page
- * @pte   : target page table entry (PTE)
- * @fpn   : frame page number (FPN)
+ * @mm    : address space (caller->mm when NULL)
+ * @pgn   : page number
+ * @fpn   : frame page number (FPN), at most PAGING64_PTE_FPN_MAX
  * @caller: caller
  */
 int pte_set_fpn(struct mm_struct *mm, addr_t pgn, addr_t fpn, struct pcb_t *caller)
 {
-  struct krnl_t *krnl = caller->krnl;
+  uint64_t *pte;
+  int ret;
 
-  addr_t *pte = NULL;
-  addr_t pgd=0;
-  addr_t p4d=0;
-  addr_t pud=0;
-  addr_t pmd=0;
-  addr_t pt=0;
-	
-  // dummy pte alloc to avoid runtime error
-  pte = malloc(sizeof(addr_t));
-#ifdef MM64	
-  /* Get value from the system */
-  /* TODO Perform multi-level page mapping */
-  get_pd_from_pagenum(pgn, &pgd, &p4d, &pud, &pmd, &pt);
-  //... krnl->mm->pgd
-  //... krnl->mm->pt
-  //pte = &krnl->mm->pt;
-#else
-  pte = &krnl->mm->pgd[pgn];
-#endif
+  mm = pick_mm(mm, caller);
+  if (mm == NULL)
+    return MM64_ERR_INVAL;
+  ret = check_pgn(pgn);
+  if (ret != 0)
+    return ret;
 
-  SETBIT(*pte, PAGING_PTE_PRESENT_MASK);
-  CLRBIT(*pte, PAGING_PTE_SWAPPED_MASK);
+  pthread_mutex_lock(&mm64_lock);
+  pte = walk_locked(mm, pgn, 1);
+  ret = (pte == NULL) ? MM64_ERR_NOMEM : pte_make_present(pte, fpn);
+  pthread_mutex_unlock(&mm64_lock);
 
-  SETVAL(*pte, fpn, PAGING_PTE_FPN_MASK, PAGING_PTE_FPN_LOBIT);
-
-  return 0;
+  return ret;
 }
 
 
 /* Get PTE page table entry
- * @caller : caller
+ * @mm     : address space (caller->mm when NULL)
  * @pgn    : page number
  * @caller: caller
- * @ret    : page table entry
+ * @ret    : the value of the page table entry, 0 if the page was never mapped
+ *           (nothing is allocated)
  **/
 addr_t pte_get_entry(struct mm_struct *mm, addr_t pgn, struct pcb_t *caller)
 {
-  struct krnl_t *krnl = caller->krnl;
+  uint64_t *pte;
+  addr_t val = 0;
 
-  addr_t *pte = NULL;
-  addr_t pgd=0;
-  addr_t p4d=0;
-  addr_t pud=0;
-  addr_t pmd=0;
-  addr_t pt=0;
-	
-  // dummy pte alloc to avoid runtime error
-  pte = malloc(sizeof(addr_t));
-#ifdef MM64	
-  /* Get value from the system */
-  /* TODO Perform multi-level page mapping */
-  get_pd_from_pagenum(pgn, &pgd, &p4d, &pud, &pmd, &pt);
-  //... krnl->mm->pgd
-  //... krnl->mm->pt
-  //pte = &krnl->mm->pt;
-#else	
-  pte = &krnl->mm->pgd[pgn];
-#endif
+  mm = pick_mm(mm, caller);
+  if (mm == NULL || check_pgn(pgn) != 0)
+    return 0;
 
-  return (addr_t) &pte;
+  pthread_mutex_lock(&mm64_lock);
+  pte = walk_locked(mm, pgn, 0);
+  if (pte != NULL)
+    val = *pte;
+  pthread_mutex_unlock(&mm64_lock);
+
+  return val;
 }
 
 /* Set PTE page table entry
- * @caller : caller
- * @pgn    : page number
- * @ret    : page table entry
+ * @mm      : address space (caller->mm when NULL)
+ * @pgn     : page number
+ * @pte_val : the new value of the entry
+ * @ret     : 0 or a MM64_ERR_* code
  **/
 int pte_set_entry(struct mm_struct *mm, addr_t pgn, uint64_t pte_val, struct pcb_t *caller)
 {
-  struct krnl_t *krnl = caller->krnl;
+  uint64_t *pte;
+  int ret;
 
-  addr_t *pte = NULL;
-  addr_t pgd=0;
-  addr_t p4d=0;
-  addr_t pud=0;
-  addr_t pmd=0;
-  addr_t pt=0;
-	
-  // dummy pte alloc to avoid runtime error
-  pte = malloc(sizeof(addr_t));
-#ifdef MM64	
-  /* Get value from the system */
-  /* TODO Perform multi-level page mapping */
-  get_pd_from_pagenum(pgn, &pgd, &p4d, &pud, &pmd, &pt);
-  //... krnl->mm->pgd
-  //... krnl->mm->pt
-  //pte = &krnl->mm->pt;
-#else	
-  pte = pte_val;
-#endif
+  mm = pick_mm(mm, caller);
+  if (mm == NULL)
+    return MM64_ERR_INVAL;
+  ret = check_pgn(pgn);
+  if (ret != 0)
+    return ret;
 
-	return 0;
+  pthread_mutex_lock(&mm64_lock);
+  pte = walk_locked(mm, pgn, 1);
+  if (pte != NULL)
+    *pte = pte_val;
+  pthread_mutex_unlock(&mm64_lock);
+
+  return (pte == NULL) ? MM64_ERR_NOMEM : 0;
 }
 
 /*
+ * mm64_get_pte - address of the PTE of a page
+ * @create : allocate the missing tables
+ * @ret    : NULL when the page has no table (or the page number is not valid)
+ * The pointer stays valid until mm64_free_tables.
+ */
+uint64_t *mm64_get_pte(struct mm_struct *mm, uint64_t pgn, int create)
+{
+  uint64_t *pte;
+
+  if (mm == NULL || check_pgn(pgn) != 0)
+    return NULL;
+
+  pthread_mutex_lock(&mm64_lock);
+  pte = walk_locked(mm, pgn, create);
+  pthread_mutex_unlock(&mm64_lock);
+
+  return pte;
+}
+
+static void free_table(uint64_t *table, int lvl)
+{
+  unsigned i;
+
+  if (table == NULL)
+    return;
+
+  if (lvl < PAGING64_LEVELS - 1)
+  {
+    for (i = 0; i < PAGING64_PD_ENTRIES; i++)
+    {
+      if (table[i] != 0)
+        free_table(MM64_TBL(table[i]), lvl + 1);
+    }
+  }
+  free(table);
+}
+
+/* mm64_free_tables - release every page table of an address space */
+void mm64_free_tables(struct mm_struct *mm)
+{
+  if (mm == NULL)
+    return;
+
+  pthread_mutex_lock(&mm64_lock);
+  free_table(mm->pgd, 0);
+  mm->pgd = NULL;
+  mm->p4d = NULL;
+  mm->pud = NULL;
+  mm->pmd = NULL;
+  mm->pt = NULL;
+  pthread_mutex_unlock(&mm64_lock);
+}
+
+
+/*
+ * mm64_translate - the MMU: virtual address -> physical address of RAM
+ * @mm        : address space
+ * @vaddr     : virtual address
+ * @user_mode : non-zero for a user mode access, which cannot reach the
+ *              kernel space (PDF p.15: only copy_from_user/copy_to_user can)
+ * @paddr     : frame number * page size + offset
+ * @ret       : 0, or MM64_ERR_NONCANONICAL / KERNEL / UNMAPPED / SWAPPED
+ *              (the last one: the page is in a swap device)
+ *
+ * Nothing is allocated. Each entry read counts as one page-table read and a
+ * successful translation as one data access (mm64_acc_stats).
+ */
+int mm64_translate(struct mm_struct *mm, uint64_t vaddr, int user_mode, uint64_t *paddr)
+{
+  uint64_t idx[PAGING64_LEVELS];
+  uint64_t *table;
+  uint64_t ent;
+  int lvl;
+  int ret;
+
+  pthread_mutex_lock(&mm64_lock);
+  mm64_acc.translations++;
+
+  if (mm == NULL || mm->pgd == NULL || paddr == NULL)
+  {
+    ret = MM64_ERR_INVAL;
+    goto fault;
+  }
+  if (!paging64_is_canonical(vaddr))
+  {
+    ret = MM64_ERR_NONCANONICAL;
+    goto fault;
+  }
+  if (user_mode && paging64_is_kernel_addr(vaddr))
+  {
+    ret = MM64_ERR_KERNEL;
+    goto fault;
+  }
+
+  idx[0] = PAGING64_ADDR_PGD(vaddr);
+  idx[1] = PAGING64_ADDR_P4D(vaddr);
+  idx[2] = PAGING64_ADDR_PUD(vaddr);
+  idx[3] = PAGING64_ADDR_PMD(vaddr);
+  idx[4] = PAGING64_ADDR_PT(vaddr);
+
+  table = mm->pgd;
+  for (lvl = 0; lvl < PAGING64_LEVELS; lvl++)
+  {
+    ent = table[idx[lvl]];
+    mm64_acc.table_reads++;
+
+    if (lvl < PAGING64_LEVELS - 1)
+    {
+      if (ent == 0)
+      {
+        ret = MM64_ERR_UNMAPPED;
+        goto fault;
+      }
+      table = MM64_TBL(ent);
+    }
+  }
+
+  /* ent is the PTE */
+  if (!PTE64_IS_PRESENT(ent))
+  {
+    ret = PTE64_IS_SWAPPED(ent) ? MM64_ERR_SWAPPED : MM64_ERR_UNMAPPED;
+    goto fault;
+  }
+
+  *paddr = (PTE64_GETVAL(ent, PAGING64_PTE_FPN_MASK, PAGING_PTE_FPN_LOBIT)
+            << PAGING64_ADDR_PT_SHIFT) | PAGING64_ADDR_OFFST(vaddr);
+  mm64_acc.data_access++;
+  pthread_mutex_unlock(&mm64_lock);
+
+  return 0;
+
+fault:
+  mm64_acc.faults++;
+  pthread_mutex_unlock(&mm64_lock);
+
+  return ret;
+}
+
+
+static void stat_table(const uint64_t *table, int lvl, struct mm64_tbl_stats *st)
+{
+  unsigned i;
+
+  st->tables[lvl]++;
+  st->bytes += PAGING64_PD_BYTES;
+
+  for (i = 0; i < PAGING64_PD_ENTRIES; i++)
+  {
+    if (table[i] == 0)
+      continue;
+
+    st->used[lvl]++;
+    if (lvl < PAGING64_LEVELS - 1)
+      stat_table(MM64_TBL(table[i]), lvl + 1, st);
+    else if (PTE64_IS_PRESENT(table[i]))
+      st->mapped_pages++;
+    else if (PTE64_IS_SWAPPED(table[i]))
+      st->swapped_pages++;
+  }
+}
+
+/* mm64_get_tbl_stats - size of the page tables of an address space */
+void mm64_get_tbl_stats(struct mm_struct *mm, struct mm64_tbl_stats *st)
+{
+  if (st == NULL)
+    return;
+
+  memset(st, 0, sizeof(*st));
+  if (mm == NULL)
+    return;
+
+  pthread_mutex_lock(&mm64_lock);
+  if (mm->pgd != NULL)
+    stat_table(mm->pgd, 0, st);
+  pthread_mutex_unlock(&mm64_lock);
+}
+
+void mm64_get_acc_stats(struct mm64_acc_stats *st)
+{
+  if (st == NULL)
+    return;
+
+  pthread_mutex_lock(&mm64_lock);
+  *st = mm64_acc;
+  pthread_mutex_unlock(&mm64_lock);
+}
+
+void mm64_reset_acc_stats(void)
+{
+  pthread_mutex_lock(&mm64_lock);
+  memset(&mm64_acc, 0, sizeof(mm64_acc));
+  pthread_mutex_unlock(&mm64_lock);
+}
+
+/* mm64_print_stats - statistics for the report, every line starts with [MM64-STAT] */
+void mm64_print_stats(struct mm_struct *mm)
+{
+  static const char *const name[PAGING64_LEVELS] = {"PGD", "P4D", "PUD", "PMD", "PT"};
+  struct mm64_tbl_stats ts;
+  struct mm64_acc_stats as;
+  uint64_t total = 0;
+  int lvl;
+
+  mm64_get_tbl_stats(mm, &ts);
+  mm64_get_acc_stats(&as);
+
+  for (lvl = 0; lvl < PAGING64_LEVELS; lvl++)
+    total += ts.tables[lvl];
+
+  printf("[MM64-STAT] page tables: %llu tables, %llu bytes (%u bytes per table)\n",
+         (unsigned long long)total, (unsigned long long)ts.bytes,
+         (unsigned)PAGING64_PD_BYTES);
+  for (lvl = 0; lvl < PAGING64_LEVELS; lvl++)
+  {
+    printf("[MM64-STAT]   %s: %llu tables, %llu of %llu entries used\n", name[lvl],
+           (unsigned long long)ts.tables[lvl], (unsigned long long)ts.used[lvl],
+           (unsigned long long)ts.tables[lvl] * PAGING64_PD_ENTRIES);
+  }
+  printf("[MM64-STAT] pages: %llu in RAM, %llu swapped out\n",
+         (unsigned long long)ts.mapped_pages, (unsigned long long)ts.swapped_pages);
+  printf("[MM64-STAT] one flat table for the %d-bit address space: %llu TiB\n",
+         PAGING64_CPU_BUS_WIDTH,
+         (unsigned long long)(((1ULL << (PAGING64_CPU_BUS_WIDTH - PAGING64_ADDR_PT_SHIFT))
+                               * sizeof(uint64_t)) >> 40));
+  printf("[MM64-STAT] translations (all processes): %llu, faults: %llu\n",
+         (unsigned long long)as.translations, (unsigned long long)as.faults);
+  printf("[MM64-STAT] memory accesses (all processes): %llu = %llu page-table reads + %llu data accesses\n",
+         (unsigned long long)(as.table_reads + as.data_access),
+         (unsigned long long)as.table_reads, (unsigned long long)as.data_access);
+}
+
+
+/*
  * vmap_pgd_memset - map a range of page at aligned address
+ *
+ * Reserves the page tables of the range: every table on the way of the pgnum
+ * pages is created, but no frame is attached. The PTEs that exist are kept.
+ * @ret : 0 or a MM64_ERR_* code
  */
 int vmap_pgd_memset(struct pcb_t *caller,           // process call
                     addr_t addr,                       // start address which is aligned to pagesz
                     int pgnum)                      // num of mapping page
 {
-  //int pgit = 0;
-  //uint64_t pattern = 0xdeadbeef;
+  struct mm_struct *mm;
+  uint64_t pgn;
+  int pgit;
+  int ret = 0;
 
-  /* TODO memset the page table with given pattern
-   */
+  if (caller == NULL || caller->mm == NULL || pgnum < 0)
+    return MM64_ERR_INVAL;
+  if (addr & PAGING64_ADDR_OFFST_MASK)
+    return MM64_ERR_INVAL; /* not aligned to the page size */
 
-  return 0;
+  mm = caller->mm;
+  pgn = PAGING64_PGN(addr);
+
+  pthread_mutex_lock(&mm64_lock);
+  for (pgit = 0; pgit < pgnum; pgit++)
+  {
+    ret = check_pgn(pgn + pgit);
+    if (ret != 0)
+      break;
+    if (walk_locked(mm, pgn + pgit, 1) == NULL)
+    {
+      ret = MM64_ERR_NOMEM;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&mm64_lock);
+
+  return ret;
 }
 
 /*
  * vmap_page_range - map a range of page at aligned address
+ * @ret : the number of pages mapped (less than pgnum if the frames run out or
+ *        a page cannot be mapped), ret_rg is [addr, addr + mapped * page size)
  */
 addr_t vmap_page_range(struct pcb_t *caller,           // process call
                     addr_t addr,                       // start address which is aligned to pagesz // start
@@ -267,28 +640,54 @@ addr_t vmap_page_range(struct pcb_t *caller,           // process call
                     struct framephy_struct *frames, // list of the mapped frames
                     struct vm_rg_struct *ret_rg)    // return mapped region, the real mapped fp
 {                                                   // no guarantee all given pages are mapped
-//struct framephy_struct *fpit;
-//int pgit = 0;
-//addr_t pgn;
+  struct framephy_struct *fpit = frames;
+  struct mm_struct *mm;
+  uint64_t pgn;
+  int pgit = 0;
 
-  /* TODO: update the rg_end and rg_start of ret_rg 
-  //ret_rg->rg_end =  ....
-  //ret_rg->rg_start = ...
-  //ret_rg->vmaid = ...
-  */
+  if (ret_rg != NULL)
+  {
+    ret_rg->vmaid = 0; /* only the first vm area is used */
+    ret_rg->rg_start = addr;
+    ret_rg->rg_end = addr;
+    ret_rg->rg_next = NULL;
+  }
 
-  /* TODO map range of frame to address space
-   *      [addr to addr + pgnum*PAGING_PAGESZ
-   *      in page table caller->krnl->mm->pgd,
-   *                    caller->krnl->mm->pud...
-   *                    ...
-   */
+  if (caller == NULL || caller->mm == NULL || pgnum <= 0 ||
+      (addr & PAGING64_ADDR_OFFST_MASK))
+    return 0;
 
-  /* Tracking for later page replacement activities (if needed)
-   * Enqueue new usage page */
-  //enlist_pgn_node(&caller->krnl->mm->fifo_pgn, pgn64 + pgit);
+  mm = caller->mm;
+  pgn = PAGING64_PGN(addr);
 
-  return 0;
+  for (pgit = 0; pgit < pgnum && fpit != NULL; pgit++, fpit = fpit->fp_next)
+  {
+    if (pte_set_fpn(mm, pgn + pgit, fpit->fpn, caller) != 0)
+      break;
+
+    /* Tracking for later page replacement activities (if needed)
+     * Enqueue new usage page */
+    enlist_pgn_node(&mm->fifo_pgn, pgn + pgit);
+  }
+
+  if (ret_rg != NULL)
+    ret_rg->rg_end = addr + (addr_t)pgit * PAGING64_PAGESZ;
+
+  return pgit;
+}
+
+/* Give every frame of a list back to the device and free the list */
+static void release_frames(struct memphy_struct *mram, struct framephy_struct *fp)
+{
+  while (fp != NULL)
+  {
+    struct framephy_struct *next = fp->fp_next;
+
+    if (mram != NULL)
+      MEMPHY_put_freefp(mram, fp->fpn);
+    free(fp);
+    fp = next;
+  }
 }
 
 /*
@@ -296,39 +695,55 @@ addr_t vmap_page_range(struct pcb_t *caller,           // process call
  * @caller    : caller
  * @req_pgnum : request page num
  * @frm_lst   : frame list
+ * @ret       : 0, MM64_ERR_NOMEM (-3000) if the RAM cannot give req_pgnum
+ *              frames that a PTE can hold (nothing is kept then), or
+ *              MM64_ERR_INVAL
  */
-
 addr_t alloc_pages_range(struct pcb_t *caller, int req_pgnum, struct framephy_struct **frm_lst)
 {
-  //addr_t fpn;
-  //int pgit;
-  //struct framephy_struct *newfp_str = NULL;
-  //struct framephy_struct **cur = frm_lst;
+  struct framephy_struct *head = NULL;
+  struct framephy_struct **tail = &head;
+  struct memphy_struct *mram;
+  int pgit;
 
-  /* TODO: allocate the page 
-  //caller-> ...
-  //frm_lst-> ...
-  */
+  if (frm_lst == NULL)
+    return (addr_t)MM64_ERR_INVAL;
+  *frm_lst = NULL;
 
+  if (caller == NULL || caller->krnl == NULL || caller->krnl->mram == NULL ||
+      req_pgnum < 0)
+    return (addr_t)MM64_ERR_INVAL;
+  mram = caller->krnl->mram;
 
-/*
   for (pgit = 0; pgit < req_pgnum; pgit++)
   {
-    // TODO: allocate the page 
-    if (MEMPHY_get_freefp(caller->mram, &fpn) == 0)
+    struct framephy_struct *node;
+    addr_t fpn;
+
+    if (MEMPHY_get_freefp(mram, &fpn) != 0)
+      goto nomem;
+
+    node = (fpn > PAGING64_PTE_FPN_MAX) ? NULL : malloc(sizeof(struct framephy_struct));
+    if (node == NULL)
     {
-      newfp_str->fpn = fpn;
+      /* A frame beyond the FPN field of the PTE (or no host memory): unusable */
+      MEMPHY_put_freefp(mram, fpn);
+      goto nomem;
     }
-    else
-    { // TODO: ERROR CODE of obtaining somes but not enough frames
-    }
+
+    node->fpn = fpn;
+    node->fp_next = NULL;
+    node->owner = NULL;
+    *tail = node;
+    tail = &node->fp_next;
   }
-*/
 
-
-  /* End TODO */
-
+  *frm_lst = head;
   return 0;
+
+nomem:
+  release_frames(mram, head);
+  return (addr_t)MM64_ERR_NOMEM;
 }
 
 /*
@@ -339,11 +754,18 @@ addr_t alloc_pages_range(struct pcb_t *caller, int req_pgnum, struct framephy_st
  * @mapstart  : start mapping point
  * @incpgnum  : number of mapped page
  * @ret_rg    : returned region
+ * @ret       : 0, or (addr_t)-1 when the pages could not all be mapped
+ *              (the frames that are not mapped are given back)
  */
 addr_t vm_map_ram(struct pcb_t *caller, addr_t astart, addr_t aend, addr_t mapstart, int incpgnum, struct vm_rg_struct *ret_rg)
 {
   struct framephy_struct *frm_lst = NULL;
-  addr_t ret_alloc = 0;
+  struct framephy_struct *fpit;
+  addr_t mapped;
+  int pgit;
+
+  (void)astart;
+  (void)aend;
 
   /*@bksysnet: author provides a feasible solution of getting frames
    *FATAL logic in here, wrong behaviour if we have not enough page
@@ -352,22 +774,24 @@ addr_t vm_map_ram(struct pcb_t *caller, addr_t astart, addr_t aend, addr_t mapst
    *in endless procedure of swap-off to get frame and we have not provide
    *duplicate control mechanism, keep it simple
    */
-  ret_alloc = alloc_pages_range(caller, incpgnum, &frm_lst);
-
-  if (ret_alloc < 0 && ret_alloc != -3000)
-    return -1;
-
-  /* Out of memory */
-  if (ret_alloc == -3000)
-  {
-    return -1;
-  }
+  if ((int)alloc_pages_range(caller, incpgnum, &frm_lst) != 0)
+    return (addr_t)-1;
 
   /* it leaves the case of memory is enough but half in ram, half in swap
    * do the swaping all to swapper to get the all in ram */
-   vmap_page_range(caller, mapstart, incpgnum, frm_lst, ret_rg);
+  mapped = vmap_page_range(caller, mapstart, incpgnum, frm_lst, ret_rg);
 
-  return 0;
+  /* The mapped frames now belong to the page table; give back the others */
+  fpit = frm_lst;
+  for (pgit = 0; pgit < (int)mapped && fpit != NULL; pgit++)
+  {
+    struct framephy_struct *next = fpit->fp_next;
+    free(fpit);
+    fpit = next;
+  }
+  release_frames(caller->krnl->mram, fpit);
+
+  return (mapped == (addr_t)incpgnum) ? 0 : (addr_t)-1;
 }
 
 /* Swap copy content page from source frame to destination frame
@@ -394,8 +818,9 @@ int __swap_cp_page(struct memphy_struct *mpsrc, addr_t srcfpn,
 #endif
 
     BYTE data;
-    MEMPHY_read(mpsrc, addrsrc, &data);
-    MEMPHY_write(mpdst, addrdst, data);
+    if (MEMPHY_read(mpsrc, addrsrc, &data) != 0 ||
+        MEMPHY_write(mpdst, addrdst, data) != 0)
+      return -1;
   }
 
   return 0;
@@ -405,37 +830,56 @@ int __swap_cp_page(struct memphy_struct *mpsrc, addr_t srcfpn,
  *Initialize a empty Memory Management instance
  * @mm:     self mm
  * @caller: mm owner
+ *
+ * The callers give a malloc'ed struct, so everything is cleared here. Only the
+ * PGD is allocated: the other tables come with the first mapped page.
  */
 int init_mm(struct mm_struct *mm, struct pcb_t *caller)
 {
-  struct vm_area_struct *vma0 = malloc(sizeof(struct vm_area_struct));
+  struct vm_area_struct *vma0;
+  struct vm_rg_struct *first_rg;
 
-  /* TODO init page table directory */
-   //mm->pgd = ...
-   //mm->p4d = ...
-   //mm->pud = ...
-   //mm->pmd = ...
-   //mm->pt = ...
+  (void)caller;
 
+  if (mm == NULL)
+    return MM64_ERR_INVAL;
+
+  memset(mm, 0, sizeof(struct mm_struct));
+
+  mm->pgd = new_table();
+  if (mm->pgd == NULL)
+    return MM64_ERR_NOMEM;
+
+  vma0 = malloc(sizeof(struct vm_area_struct));
+  if (vma0 == NULL)
+  {
+    free(mm->pgd);
+    mm->pgd = NULL;
+    return MM64_ERR_NOMEM;
+  }
 
   /* By default the owner comes with at least one vma */
   vma0->vm_id = 0;
   vma0->vm_start = 0;
   vma0->vm_end = vma0->vm_start;
   vma0->sbrk = vma0->vm_start;
-  struct vm_rg_struct *first_rg = init_vm_rg(vma0->vm_start, vma0->vm_end);
+  vma0->vm_freerg_list = NULL;
+  first_rg = init_vm_rg(vma0->vm_start, vma0->vm_end);
+  if (first_rg == NULL)
+  {
+    free(vma0);
+    free(mm->pgd);
+    mm->pgd = NULL;
+    return MM64_ERR_NOMEM;
+  }
   enlist_vm_rg_node(&vma0->vm_freerg_list, first_rg);
 
-  /* TODO update VMA0 next */
-  // vma0->next = ...
+  vma0->vm_next = NULL;
 
   /* Point vma owner backward */
-  //vma0->vm_mm = mm; 
+  vma0->vm_mm = mm;
 
-  /* TODO: update mmap */
-  //mm->mmap = ...
-  //mm->symrgtbl = ...
-  //mm->kcpooltbl
+  mm->mmap = vma0;
 
   return 0;
 }
@@ -444,6 +888,10 @@ struct vm_rg_struct *init_vm_rg(addr_t rg_start, addr_t rg_end)
 {
   struct vm_rg_struct *rgnode = malloc(sizeof(struct vm_rg_struct));
 
+  if (rgnode == NULL)
+    return NULL;
+
+  rgnode->vmaid = 0;
   rgnode->rg_start = rg_start;
   rgnode->rg_end = rg_end;
   rgnode->rg_next = NULL;
@@ -462,6 +910,9 @@ int enlist_vm_rg_node(struct vm_rg_struct **rglist, struct vm_rg_struct *rgnode)
 int enlist_pgn_node(struct pgn_t **plist, addr_t pgn)
 {
   struct pgn_t *pnode = malloc(sizeof(struct pgn_t));
+
+  if (pnode == NULL)
+    return -1;
 
   pnode->pgn = pgn;
   pnode->pg_next = *plist;
@@ -532,20 +983,72 @@ int print_list_pgn(struct pgn_t *ip)
   return 0;
 }
 
+/* List the PTEs of [start, end) that exist: only the tables that exist and
+ * overlap the range are visited, so a huge range stays cheap */
+static void dump_table(const uint64_t *table, int lvl, uint64_t base,
+                       uint64_t start, uint64_t end)
+{
+  unsigned shift = PAGING64_ADDR_OFFST_HIBIT + 1 +
+                   PAGING64_PD_BITS * (PAGING64_LEVELS - 1 - lvl);
+  unsigned i;
+
+  for (i = 0; i < PAGING64_PD_ENTRIES; i++)
+  {
+    uint64_t lo, hi;
+
+    if (table[i] == 0)
+      continue;
+
+    lo = base | ((uint64_t)i << shift);
+    if (lvl == 0 && i >= PAGING64_PD_ENTRIES / 2)
+      lo |= 0xFE00000000000000ULL; /* canonical: sign extension of bit 56 */
+    hi = lo + (((uint64_t)1 << shift) - 1);
+
+    if (hi < start || lo >= end)
+      continue;
+
+    if (lvl < PAGING64_LEVELS - 1)
+      dump_table(MM64_TBL(table[i]), lvl + 1, lo, start, end);
+    else if (PTE64_IS_PRESENT(table[i]))
+      printf("  page 0x%016llx: pte=0x%016llx present fpn=%llu\n",
+             (unsigned long long)lo, (unsigned long long)table[i],
+             (unsigned long long)PTE64_GETVAL(table[i], PAGING64_PTE_FPN_MASK,
+                                              PAGING_PTE_FPN_LOBIT));
+    else if (PTE64_IS_SWAPPED(table[i]))
+      printf("  page 0x%016llx: pte=0x%016llx swapped type=%llu offset=%llu\n",
+             (unsigned long long)lo, (unsigned long long)table[i],
+             (unsigned long long)PTE64_GETVAL(table[i], PAGING64_PTE_SWPTYP_MASK,
+                                              PAGING_PTE_SWPTYP_LOBIT),
+             (unsigned long long)PTE64_GETVAL(table[i], PAGING64_PTE_SWPOFF_MASK,
+                                              PAGING_PTE_SWPOFF_LOBIT));
+    else
+      printf("  page 0x%016llx: pte=0x%016llx\n",
+             (unsigned long long)lo, (unsigned long long)table[i]);
+  }
+}
+
+/*
+ * print_pgtbl - dump the page table of the caller
+ *
+ * Always prints the first table of PGD, P4D, PUD and PMD. When [start, end) is
+ * a real range (end is not (addr_t)-1) the pages mapped in it are listed too.
+ */
 int print_pgtbl(struct pcb_t *caller, addr_t start, addr_t end)
 {
-//addr_t pgn = ...
-//addr_t pgit = ...
-//struct mm_struct *mm = ...
-  addr_t pgd=0;
-  addr_t p4d=0;
-  addr_t pud=0;
-  addr_t pmd=0;
-  addr_t pt=0;
+  struct mm_struct *mm;
 
-  get_pd_from_address(start, &pgd, &p4d, &pud, &pmd, &pt);
+  if (caller == NULL || caller->mm == NULL)
+    return MM64_ERR_INVAL;
+  mm = caller->mm;
 
-  /* TODO traverse the page map and dump the page directory entries */
+  pthread_mutex_lock(&mm64_lock);
+  printf(" PDG=%016llx P4g=%016llx PUD=%016llx PMD=%016llx\n",
+         (unsigned long long)(uintptr_t)mm->pgd, (unsigned long long)(uintptr_t)mm->p4d,
+         (unsigned long long)(uintptr_t)mm->pud, (unsigned long long)(uintptr_t)mm->pmd);
+
+  if (end != (addr_t)-1 && start < end && mm->pgd != NULL)
+    dump_table(mm->pgd, 0, 0, start, end);
+  pthread_mutex_unlock(&mm64_lock);
 
   return 0;
 }

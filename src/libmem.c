@@ -287,49 +287,71 @@ int pg_getpage(struct mm_struct *mm, int pgn, int *fpn, struct pcb_t *caller)
  *@value: value
  *
  */
-int pg_getval(struct mm_struct *mm, int addr, BYTE *data, struct pcb_t *caller)
+/* Resolve a resident page. Page replacement is a separate Memory/Paging task. */
+static int resident_phys_addr(struct mm_struct *mm, addr_t addr,
+                              struct pcb_t *caller, addr_t *physical)
 {
-  int pgn = PAGING_PGN(addr);
-//int off = ...
-  int fpn;
-
-  if (pg_getpage(mm, pgn, &fpn, caller) != 0)
-    return -1; /* invalid page access */
-
-//int phyaddr = ...
-
-  /* TODO 
-   *  MEMPHY_read(caller->krnl->mram, phyaddr, data);
-   *  MEMPHY READ 
-   *  SYSCALL 17 sys_memmap with SYSMEM_IO_READ
-   */
-
+  if (caller == NULL || caller->krnl == NULL || mm == NULL ||
+      mm != caller->mm || physical == NULL)
+    return -1;
+#ifdef MM64
+  uint64_t paddr;
+  int ret = mm64_translate(mm, addr, 1, &paddr);
+  if (ret != 0)
+    return ret;
+  *physical = (addr_t)paddr;
+#else
+  addr_t pte = pte_get_entry(mm, PAGING_PGN(addr), caller);
+  if (!PAGING_PAGE_PRESENT(pte))
+    return -1;
+  *physical = (addr_t)PAGING_FPN(pte) * PAGING_PAGESZ + PAGING_OFFST(addr);
+#endif
   return 0;
 }
 
-/*pg_setval - write value to given offset
- *@mm: memory region
- *@addr: virtual address to acess
- *@value: value
- *
- */
-int pg_setval(struct mm_struct *mm, int addr, BYTE value, struct pcb_t *caller)
+int pg_getval(struct mm_struct *mm, addr_t addr, BYTE *data,
+              struct pcb_t *caller)
 {
-  int pgn = PAGING_PGN(addr);
-//int off = ...
-  int fpn;
+  addr_t phyaddr;
+  if (data == NULL)
+    return -1;
+  int ret = resident_phys_addr(mm, addr, caller, &phyaddr);
+  if (ret != 0)
+    return ret;
+  struct sc_regs regs = {0};
+  regs.a1 = SYSMEM_IO_READ;
+  regs.a2 = phyaddr;
+  ret = _syscall(caller->krnl, caller->pid, 17, &regs);
+  if (ret == 0)
+    *data = (BYTE)regs.a3;
+  return ret;
+}
 
-  /* Get the page to MEMRAM, swap from MEMSWAP if needed */
-  if (pg_getpage(mm, pgn, &fpn, caller) != 0)
-    return -1; /* invalid page access */
+int pg_setval(struct mm_struct *mm, addr_t addr, BYTE value,
+              struct pcb_t *caller)
+{
+  addr_t phyaddr;
+  int ret = resident_phys_addr(mm, addr, caller, &phyaddr);
+  if (ret != 0)
+    return ret;
+  struct sc_regs regs = {0};
+  regs.a1 = SYSMEM_IO_WRITE;
+  regs.a2 = phyaddr;
+  regs.a3 = (unsigned char)value;
+  return _syscall(caller->krnl, caller->pid, 17, &regs);
+}
 
-
-  /* TODO 
-   *  MEMPHY_write(caller->krnl->mram, phyaddr, value);
-   *  MEMPHY WRITE with SYSMEM_IO_WRITE 
-   * SYSCALL 17 sys_memmap
-   */
-
+/* Resolve a byte offset within an allocated symbol in the requested VMA. */
+static int region_address(struct pcb_t *caller, int vmaid, int rgid,
+                          addr_t offset, addr_t *address)
+{
+  struct vm_rg_struct *rg = get_symrg_byid(caller->mm, rgid);
+  struct vm_area_struct *vma = get_vma_by_num(caller->mm, vmaid);
+  if (rg == NULL || vma == NULL || rg->rg_start >= rg->rg_end ||
+      rg->rg_start < vma->vm_start || rg->rg_end > vma->sbrk ||
+      offset >= rg->rg_end - rg->rg_start)
+    return -1;
+  *address = rg->rg_start + offset;
   return 0;
 }
 
@@ -343,15 +365,16 @@ int pg_setval(struct mm_struct *mm, int addr, BYTE value, struct pcb_t *caller)
  */
 int __read(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE *data)
 {
-  struct vm_rg_struct *currg = get_symrg_byid(caller->mm, rgid);
+  if (caller == NULL || caller->krnl == NULL || caller->mm == NULL || data == NULL)
+    return -1;
 
-//struct vm_area_struct *cur_vma = get_vma_by_num(caller->krnl->mm, vmaid);
-
-  /* TODO Invalid memory identify */
-
-  pg_getval(caller->krnl->mm, currg->rg_start + offset, data, caller);
-
-  return 0;
+  addr_t address;
+  pthread_mutex_lock(&mmvm_lock);
+  int ret = region_address(caller, vmaid, rgid, offset, &address);
+  if (ret == 0)
+    ret = pg_getval(caller->mm, address, data, caller);
+  pthread_mutex_unlock(&mmvm_lock);
+  return ret;
 }
 
 /*libread - PAGING-based read a region memory */
@@ -361,11 +384,14 @@ int libread(
     addr_t offset,    // Source address = [source] + [offset]
     uint32_t* destination)
 {
-  BYTE data;
-printf("%s:%d\n",__func__,__LINE__);
+  if (destination == NULL)
+    return -1;
+  BYTE data = 0;
   int val = __read(proc, 0, source, offset, &data);
+  if (val != 0)
+    return val;
 
-  *destination = data;
+  *destination = (unsigned char)data;
 #ifdef IODUMP
   /* TODO dump IO content (if needed) */
 #ifdef PAGETBL_DUMP
@@ -386,21 +412,16 @@ printf("%s:%d\n",__func__,__LINE__);
  */
 int __write(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE value)
 {
-  pthread_mutex_lock(&mmvm_lock);
-  struct vm_rg_struct *currg = get_symrg_byid(caller->krnl->mm, rgid);
-
-  struct vm_area_struct *cur_vma = get_vma_by_num(caller->krnl->mm, vmaid);
-
-  if (currg == NULL || cur_vma == NULL) /* Invalid memory identify */
-  {
-    pthread_mutex_unlock(&mmvm_lock);
+  if (caller == NULL || caller->krnl == NULL || caller->mm == NULL)
     return -1;
-  }
 
-  pg_setval(caller->krnl->mm, currg->rg_start + offset, value, caller);
-
+  addr_t address;
+  pthread_mutex_lock(&mmvm_lock);
+  int ret = region_address(caller, vmaid, rgid, offset, &address);
+  if (ret == 0)
+    ret = pg_setval(caller->mm, address, value, caller);
   pthread_mutex_unlock(&mmvm_lock);
-  return 0;
+  return ret;
 }
 
 /*libwrite - PAGING-based write a region memory */
@@ -411,9 +432,9 @@ int libwrite(
     addr_t offset)
 {
   int val = __write(proc, 0, destination, offset, data);
-  if (val == -1)
+  if (val != 0)
   {
-    return -1;
+    return val;
   }
 #ifdef IODUMP
   /* TODO dump IO content (if needed) */

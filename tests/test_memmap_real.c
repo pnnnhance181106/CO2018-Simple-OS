@@ -89,6 +89,23 @@ int main(void)
     assert(invoke(&p1, SYSMEM_SWP_OP, 0, 2, NULL) == -EINVAL);
     puts("PASS: real READ, WRITE, SWP and bounds checks");
 
+    addr_t va1 = 0, va2 = 0;
+    BYTE data = 0;
+    uint32_t destination = 777;
+    assert(__alloc(&p1, 0, 1, 100, &va1) == 0);
+    assert(__alloc(&p2, 0, 1, 100, &va2) == 0);
+    assert(__write(&p1, 0, 1, 99, (BYTE)255) == 0);
+    assert(__write(&p2, 0, 1, 99, (BYTE)80) == 0);
+    assert(__read(&p1, 0, 1, 99, &data) == 0 && (unsigned char)data == 255);
+    assert(__read(&p2, 0, 1, 99, &data) == 0 && (unsigned char)data == 80);
+    assert(__read(&p1, 0, 1, 100, &data) != 0);
+    assert(__write(&p2, 0, 1, 100, 1) != 0);
+    assert(libread(&p1, 1, 100, &destination) != 0 && destination == 777);
+    assert(__read(&p1, 0, PAGING_MAX_SYMTBL_SZ, 0, &data) != 0);
+    assert(__free(&p1, 0, 1) == 0);
+    assert(__read(&p1, 0, 1, 0, &data) != 0);
+    puts("PASS: ALLOC/READ/WRITE/FREE through real libmem and syscall 17");
+
     pthread_t t1, t2;
     struct worker_arg a1 = {&p1, 10}, a2 = {&p2, 11};
     assert(pthread_create(&t1, NULL, worker, &a1) == 0);

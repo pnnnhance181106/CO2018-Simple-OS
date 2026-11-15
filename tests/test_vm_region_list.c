@@ -54,6 +54,19 @@ int MEMPHY_write(struct memphy_struct *mp, addr_t addr, BYTE value)
   return 0;
 }
 
+#ifdef MM64
+/* Region-list tests use a mocked paging backend, not actual translations. */
+int mm64_translate(struct mm_struct *mm, uint64_t vaddr, int user_mode,
+                   uint64_t *paddr)
+{
+  (void)mm;
+  (void)vaddr;
+  (void)user_mode;
+  (void)paddr;
+  return -1;
+}
+#endif
+
 int print_pgtbl(struct pcb_t *caller, addr_t start, addr_t end)
 {
   (void)caller;

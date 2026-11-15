@@ -18,6 +18,17 @@ Run os simulation
 ```bash
 make dma 
 ```
+
+## Test VM region reuse and free-list management
+
+```bash
+make test-region
+```
+
+This runs isolated checks for symbol-region bounds, free-list insertion and
+consumption, freeing allocated regions, and allocation from an existing free
+region without growing the VMA.
+
 Run DMA module:
 ```bash
 ./dma_testbench

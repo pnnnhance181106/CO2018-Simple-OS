@@ -151,3 +151,11 @@ test-mm64: $(OBJ)
 		-Wl,--gc-sections $(LIB) \
 		-o $(OBJ)/test_mm64
 	./$(OBJ)/test_mm64
+
+.PHONY: test-memmap
+test-memmap: $(OBJ) $(SRC)/syscalltbl.lst
+	$(CC) $(INC) -std=gnu11 -g -ffunction-sections -fdata-sections \
+		src/syscall.c src/libstd.c src/sys_listsyscall.c src/sys_mem.c \
+		src/mm64.c src/mm-vm.c src/mm-memphy.c tests/test_memmap_real.c \
+		-Wl,--gc-sections $(LIB) -o $(OBJ)/test_memmap_real
+	./$(OBJ)/test_memmap_real

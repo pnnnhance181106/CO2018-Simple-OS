@@ -328,7 +328,16 @@ int main(int argc, char * argv[]) {
 	struct memphy_struct mswp[PAGING_MAX_MMSWP];
 
 	/* Create MEM RAM */
-	init_memphy(&mram, memramsz, rdmflag);
+    if (init_memphy(&mram, memramsz, rdmflag) != 0) {
+    fprintf(stderr, "Failed to initialize main RAM\n");
+    return 1;
+}
+
+/* Attach Simple OS physical RAM to DMA System Bus */
+    if (sysbus_attach_ram(mram.storage, (size_t)mram.maxsz) != 0) {
+    fprintf(stderr, "Failed to attach RAM to DMA System Bus\n");
+    return 1;
+}
 
         /* Create all MEM SWAP */ 
 	int sit;
@@ -379,6 +388,8 @@ if (dma_queue_init(&dma_queue) != 0) {
     pthread_join(*dma, NULL); 
 //    /* Release DMA simulation resources */
     rtl_dma_cleanup_simulation();
+	/* Detach Simple OS RAM from DMA System Bus */
+    sysbus_detach_ram();
 //
     /* Release DMA queue synchronization resources */
     pthread_cond_destroy(&dma_queue.not_empty);

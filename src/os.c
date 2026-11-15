@@ -26,12 +26,39 @@
 
 #include "sysbus.h"
 #include "dpi_rtl.h"
+#include "dma.h"
 
 static int time_slot;
 static int num_cpus;
 static int done = 0;
 static struct krnl_t os;
+static struct dma_queue_t dma_queue;
+int dma_submit(
+    struct pcb_t *caller,
+    uint64_t source,
+    uint64_t destination,
+    uint64_t length)
+{
+    if (caller == NULL || length == 0) {
+        return -1;
+    }
 
+    struct dma_request_t *req = malloc(sizeof(*req));
+
+    if (req == NULL) {
+        return -1;
+    }
+
+    req->caller = caller;
+    req->source = source;
+    req->destination = destination;
+    req->length = length;
+    req->next = NULL;
+
+    dma_enqueue(&dma_queue, req);
+
+    return 0;
+}
 #ifdef MM_PAGING
 static unsigned long memramsz;
 static unsigned long memswpsz[PAGING_MAX_MMSWP];
@@ -127,6 +154,27 @@ static void * co_processor(void *arg) {
         printf("Cannot initialize RTL simulation\n");
         return (void*)1;
     }
+	while (1) {
+    struct dma_request_t *req = dma_wait_dequeue(&dma_queue);
+
+    if (req == NULL) {
+        break;
+    }
+
+    int result = dpi_rtl_dma_copy(
+    req->source,
+    req->destination,
+    req->length
+);
+
+if (result == 0) {
+    printf("DMA request completed\n");
+} else {
+    printf("DMA request failed\n");
+}
+
+    free(req);
+}
 	
 	/* TODO: This asynchronous implementation of DMA
      *        DMA completion callback is not yet implemented in this testbench
@@ -300,6 +348,11 @@ int main(int argc, char * argv[]) {
 #endif
 
 	/* Init scheduler */
+	/* Initialize DMA request queue */
+if (dma_queue_init(&dma_queue) != 0) {
+    fprintf(stderr, "Failed to initialize DMA queue\n");
+    return 1;
+}
 	init_scheduler();
 
 	/* Run CPU and loader */
@@ -321,7 +374,15 @@ int main(int argc, char * argv[]) {
 		pthread_join(cpu[i], NULL);
 	}
 	pthread_join(ld, NULL);
-
+	//
+	dma_queue_stop(&dma_queue);
+    pthread_join(*dma, NULL); 
+//    /* Release DMA simulation resources */
+    rtl_dma_cleanup_simulation();
+//
+    /* Release DMA queue synchronization resources */
+    pthread_cond_destroy(&dma_queue.not_empty);
+    pthread_mutex_destroy(&dma_queue.mutex);    
 	/* Stop timer */
 	stop_timer();
 

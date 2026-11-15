@@ -173,6 +173,10 @@ struct vm_area_struct *get_vma_by_num(struct mm_struct *mm, int vmaid);
 /* MEM/PHY protypes */
 int MEMPHY_get_freefp(struct memphy_struct *mp, addr_t *fpn);
 int MEMPHY_put_freefp(struct memphy_struct *mp, addr_t fpn);
+int MEMPHY_get_freefp_range(struct memphy_struct *mp, int page_count,
+                            addr_t max_fpn, addr_t *first_fpn);
+int MEMPHY_put_freefp_range(struct memphy_struct *mp, addr_t first_fpn,
+                            int page_count);
 int MEMPHY_read(struct memphy_struct * mp, addr_t addr, BYTE *value);
 int MEMPHY_write(struct memphy_struct * mp, addr_t addr, BYTE data);
 int MEMPHY_dump(struct memphy_struct * mp);

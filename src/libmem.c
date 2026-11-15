@@ -17,13 +17,16 @@
 #include "syscall.h"
 #include "libmem.h"
 #include "dma.h"
+#include <limits.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <pthread.h>
 
 static pthread_mutex_t mmvm_lock = PTHREAD_MUTEX_INITIALIZER;
+#ifdef MM64
 static pthread_mutex_t kmm_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
 
 /*enlist_vm_freerg_list - add new rg to freerg_list
  *@mm: memory region
@@ -434,18 +437,12 @@ int libwrite(
 
 int libkmem_malloc(struct pcb_t * caller, uint32_t size, uint32_t reg_index)
 {
-  /* 
-   * TODO: provide OS level management
-   *       and forward the request to helper
-   */
-//addr_t  addr;
-//int val = ...
+  addr_t alloc_addr;
 
-  /* 
-   * TODO: provide OS kmem allocation validation
-   */
+  if (reg_index >= PAGING_MAX_SYMTBL_SZ)
+    return -1;
 
-  return 0;
+  return __kmalloc(caller, 0, (int)reg_index, size, &alloc_addr) == 0 ? 0 : -1;
 }
 
 
@@ -458,15 +455,103 @@ int libkmem_malloc(struct pcb_t * caller, uint32_t size, uint32_t reg_index)
  */
 addr_t __kmalloc(struct pcb_t *caller, int vmaid, int rgid, addr_t size, addr_t *alloc_addr)
 {
-  /* TODO: provide OS kernel memory allocation
-   *       update krnl_pgd for OS kernel level management */
+#ifndef MM64
+  (void)vmaid;
+  if (alloc_addr != NULL)
+    *alloc_addr = 0;
+  (void)caller;
+  (void)rgid;
+  (void)size;
+  return (addr_t)-1;
+#else
+  struct mm_struct *kmem;
+  struct vm_area_struct *vma;
+  struct vm_rg_struct *symrg;
+  addr_t page_size = PAGING64_PAGESZ;
+  addr_t aligned_size, start, end, frame_start;
+  addr_t page_count, pgit;
 
-  //struct krnl_t *krnl = caller->krnl;
-  //krnl->symrgtbl...
-  //krnl->krnl_pgd ...
+  if (alloc_addr != NULL)
+    *alloc_addr = 0;
+  if (caller == NULL || caller->krnl == NULL || caller->krnl->mm == NULL ||
+      caller->krnl->mram == NULL || alloc_addr == NULL || size == 0 ||
+      rgid < 0 || rgid >= PAGING_MAX_SYMTBL_SZ || vmaid < 0)
+    return (addr_t)-1;
 
+  if (size > (addr_t)-1 - (page_size - 1))
+    return (addr_t)-1;
+  aligned_size = ((size + page_size - 1) / page_size) * page_size;
+  page_count = aligned_size / page_size;
+  if (page_count == 0 || page_count > (addr_t)INT_MAX)
+    return (addr_t)-1;
+
+  pthread_mutex_lock(&kmm_lock);
+  kmem = caller->krnl->mm;
+  vma = get_vma_by_num(kmem, vmaid);
+  symrg = get_symrg_byid(kmem, rgid);
+  if (vma == NULL || symrg == NULL || symrg->rg_start < symrg->rg_end)
+    goto fail;
+
+  start = vma->sbrk;
+  if (start == 0)
+    start = (addr_t)KERNEL_BASE_ADDR;
+  if (!paging64_is_kernel_addr(start) || start % page_size != 0 ||
+      aligned_size > (addr_t)-1 - start)
+    goto fail;
+  end = start + aligned_size;
+  if (!paging64_is_kernel_addr(end - 1) || size > (addr_t)-1 - start)
+    goto fail;
+
+  for (pgit = 0; pgit < page_count; pgit++)
+  {
+    uint64_t *pte = mm64_get_pte(kmem, PAGING64_PGN(start) + pgit, 1);
+    if (pte == NULL || *pte != 0)
+      goto fail;
+  }
+
+  if (MEMPHY_get_freefp_range(caller->krnl->mram, (int)page_count,
+                              PAGING64_PTE_FPN_MAX, &frame_start) != 0)
+    goto fail;
+
+  for (pgit = 0; pgit < page_count; pgit++)
+  {
+    if (pte_set_fpn(kmem, PAGING64_PGN(start) + pgit,
+                    frame_start + pgit, caller) != 0)
+    {
+      addr_t rollback;
+      int rollback_ok = 1;
+      for (rollback = 0; rollback < pgit; rollback++)
+      {
+        if (pte_set_entry(kmem, PAGING64_PGN(start) + rollback, 0, caller) != 0)
+        {
+          rollback_ok = 0;
+          fprintf(stderr, "[ERROR] __kmalloc: failed to clear a partial mapping\n");
+        }
+      }
+      if (rollback_ok &&
+          MEMPHY_put_freefp_range(caller->krnl->mram, frame_start,
+                                  (int)page_count) != 0)
+        fprintf(stderr, "[ERROR] __kmalloc: failed to return frames after mapping failure\n");
+      goto fail;
+    }
+  }
+
+  symrg->vmaid = vmaid;
+  symrg->rg_start = start;
+  symrg->rg_end = start + size;
+  symrg->rg_next = NULL;
+  if (vma->vm_start == 0)
+    vma->vm_start = start;
+  vma->sbrk = end;
+  vma->vm_end = end;
+  *alloc_addr = start;
+  pthread_mutex_unlock(&kmm_lock);
   return 0;
 
+fail:
+  pthread_mutex_unlock(&kmm_lock);
+  return (addr_t)-1;
+#endif
 }
 
 

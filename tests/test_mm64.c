@@ -4,16 +4,26 @@
  * Unit tests for the 64-bit, 5-level demand-paged page table
  * (include/mm64.h, src/mm64.c) and its integration with src/mm-vm.c.
  *
- * Linked directly against src/mm64.c, src/mm-vm.c and src/mm-memphy.c
- * (no mocks needed: these three files are self-contained once MM64 is
- * defined). Build target: `make test-mm64`.
+ * Build target: `make test-mm64`.
  */
 #include "mm64.h"
 #include "common.h"
+#include "libmem.h"
+#include "syscall.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+
+int _syscall(struct krnl_t *krnl, uint32_t pid, uint32_t syscall_num,
+             struct sc_regs *regs)
+{
+  (void)krnl;
+  (void)pid;
+  (void)syscall_num;
+  (void)regs;
+  return -1;
+}
 
 /* ------------------------------------------------------------------ */
 /* Fixtures                                                            */
@@ -429,6 +439,72 @@ static void test_inc_vma_limit(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* 10. kmalloc: kernel virtual space backed by contiguous RAM frames   */
+/* ------------------------------------------------------------------ */
+
+static void test_kmalloc_contiguous_frames(void)
+{
+  struct pcb_t proc;
+  struct krnl_t krnl;
+  struct mm_struct user_mm, kernel_mm;
+  struct memphy_struct mram;
+  struct vm_rg_struct *first, *second;
+  addr_t alloc_addr, first_fpn, pgn, drained[8];
+  uint64_t paddr;
+  int i;
+
+  setup_fixture(&proc, &krnl, &user_mm, &mram, 8);
+  assert(init_mm(&kernel_mm, &proc) == 0);
+  krnl.mm = &kernel_mm;
+
+  for (i = 0; i < 8; i++)
+    assert(MEMPHY_get_freefp(&mram, &drained[i]) == 0);
+  for (i = 0; i < 8; i += 2)
+    assert(MEMPHY_put_freefp(&mram, drained[i]) == 0);
+  assert(libkmem_malloc(&proc, PAGING64_PAGESZ + 1, 0) != 0);
+  assert(kernel_mm.symrgtbl[0].rg_start == kernel_mm.symrgtbl[0].rg_end);
+  assert(kernel_mm.mmap->sbrk == 0);
+  for (i = 1; i < 8; i += 2)
+    assert(MEMPHY_put_freefp(&mram, drained[i]) == 0);
+
+  assert(libkmem_malloc(&proc, PAGING64_PAGESZ + 1, 0) == 0);
+  first = get_symrg_byid(&kernel_mm, 0);
+  assert(first != NULL);
+  assert(first->rg_start == KERNEL_BASE_ADDR);
+  assert(first->rg_end == first->rg_start + PAGING64_PAGESZ + 1);
+
+  assert(__kmalloc(&proc, 0, 1, PAGING64_PAGESZ, &alloc_addr) == 0);
+  second = get_symrg_byid(&kernel_mm, 1);
+  assert(second != NULL && alloc_addr == second->rg_start);
+  assert(second->rg_start == first->rg_start + 2 * PAGING64_PAGESZ);
+
+  pgn = PAGING64_PGN(first->rg_start);
+  first_fpn = PTE64_GETVAL(pte_get_entry(&kernel_mm, pgn, &proc),
+                           PAGING64_PTE_FPN_MASK, PAGING_PTE_FPN_LOBIT);
+  for (i = 0; i < 3; i++)
+  {
+    assert(mm64_translate(&kernel_mm,
+                          first->rg_start + (addr_t)i * PAGING64_PAGESZ,
+                          0, &paddr) == 0);
+    assert(paddr == (first_fpn + (addr_t)i) * PAGING64_PAGESZ);
+  }
+
+  alloc_addr = 123;
+  assert(__kmalloc(&proc, 0, 1, 1, &alloc_addr) != 0);
+  assert(alloc_addr == 0);
+  assert(libkmem_malloc(&proc, 0, 2) != 0);
+  assert(libkmem_malloc(&proc, 1, PAGING_MAX_SYMTBL_SZ) != 0);
+
+  assert(MEMPHY_put_freefp_range(&mram, first_fpn, 3) == 0);
+  mm64_free_tables(&kernel_mm);
+  free(kernel_mm.mmap->vm_freerg_list);
+  free(kernel_mm.mmap);
+  teardown_fixture(&user_mm, &mram);
+
+  printf("test_kmalloc_contiguous_frames: OK\n");
+}
+
+/* ------------------------------------------------------------------ */
 
 int main(void)
 {
@@ -441,6 +517,7 @@ int main(void)
   test_tbl_stats_and_free();
   test_alloc_pages_range_rollback();
   test_inc_vma_limit();
+  test_kmalloc_contiguous_frames();
 
   printf("ALL test_mm64 TESTS PASSED\n");
   return 0;

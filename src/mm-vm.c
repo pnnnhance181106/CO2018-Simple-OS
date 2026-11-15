@@ -108,7 +108,7 @@ int validate_overlap_vm_area(struct pcb_t *caller, int vmaid, addr_t vmastart, a
 /*inc_vma_limit - increase vm area limits to reserve space for new variable
  *@caller: caller
  *@vmaid: ID vm area to alloc memory region
- *@inc_sz: increment size
+ *@inc_sz: increment size (raw, not yet page-aligned)
  *
  */
 int inc_vma_limit(struct pcb_t *caller, int vmaid, addr_t inc_sz)

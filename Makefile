@@ -143,3 +143,11 @@ clean:
 	rm -f $(SRC)/*.lst
 	rm -f $(OBJ)/*.o $(OBJ)/test_vm_region_list $(OBJ)/test_vm_region_list.exe os sched mem pdg dma_testbench *.vcd
 	rm -rf $(OBJ)
+
+.PHONY: test-mm64
+test-mm64: $(OBJ)
+	$(CC) $(INC) -std=gnu11 -g -DMM64 -ffunction-sections -fdata-sections \
+		src/mm64.c src/mm-vm.c src/mm-memphy.c tests/test_mm64.c \
+		-Wl,--gc-sections $(LIB) \
+		-o $(OBJ)/test_mm64
+	./$(OBJ)/test_mm64

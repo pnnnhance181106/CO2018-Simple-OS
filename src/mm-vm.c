@@ -47,32 +47,33 @@ int __mm_swap_page(struct pcb_t *caller, addr_t vicfpn , addr_t swpfpn)
     return 0;
 }
 
-/*get_vm_area_node_at_brk - build the vm region descriptor for a size being
- * reserved at the current break (sbrk) of a vm area, without touching the
- * vma or the page table yet
+/*get_vm_area_node_at_brk - get the requested region at the current break
  *@caller: caller
- *@vmaid: ID vm area to alloc memory region
- *@alignedsz: page-aligned size being reserved
+ *@vmaid: ID vm area to allocate memory from
+ *@size: requested region size in bytes
  *
  */
-struct vm_rg_struct *get_vm_area_node_at_brk(struct pcb_t *caller, int vmaid, addr_t alignedsz)
+struct vm_rg_struct *get_vm_area_node_at_brk(struct pcb_t *caller, int vmaid, addr_t size)
 {
-  struct vm_rg_struct *newrg;
-  struct vm_area_struct *cur_vma;
-
-  if (caller == NULL || caller->mm == NULL)
+  /*
+   * Xác định khoảng địa chỉ ảo dự kiến cấp tại sbrk.
+   * Hàm chỉ tính ranh giới của khoảng, chưa cập nhật sbrk hoặc vm_end.
+   */
+  if (caller == NULL || caller->mm == NULL || size == 0)
     return NULL;
 
-  cur_vma = get_vma_by_num(caller->mm, vmaid);
-  if (cur_vma == NULL)
+  struct vm_area_struct *cur_vma = get_vma_by_num(caller->mm, vmaid);
+  if (cur_vma == NULL || size > (addr_t)-1 - cur_vma->sbrk)
     return NULL;
 
-  newrg = init_vm_rg(cur_vma->sbrk, cur_vma->sbrk + alignedsz);
+  struct vm_rg_struct *newrg = malloc(sizeof(*newrg));
   if (newrg == NULL)
     return NULL;
 
   newrg->vmaid = vmaid;
-
+  newrg->rg_start = cur_vma->sbrk;
+  newrg->rg_end = cur_vma->sbrk + size;
+  newrg->rg_next = NULL;
   return newrg;
 }
 
@@ -85,36 +86,21 @@ struct vm_rg_struct *get_vm_area_node_at_brk(struct pcb_t *caller, int vmaid, ad
  */
 int validate_overlap_vm_area(struct pcb_t *caller, int vmaid, addr_t vmastart, addr_t vmaend)
 {
-  struct vm_area_struct *vma = caller->mm->mmap;
-
-  /* TODO validate the planned memory area is not overlapped */
-  if (vmastart >= vmaend)
-  {
+  if (caller == NULL || caller->mm == NULL || vmastart >= vmaend)
     return -1;
-  }
-
-  if (vma == NULL)
-  {
-    return -1;
-  }
-
-  /* TODO validate the planned memory area is not overlapped */
 
   struct vm_area_struct *cur_area = get_vma_by_num(caller->mm, vmaid);
   if (cur_area == NULL)
-  {
     return -1;
-  }
 
+  struct vm_area_struct *vma = caller->mm->mmap;
   while (vma != NULL)
   {
-    if (vma != cur_area && OVERLAP(cur_area->vm_start, cur_area->vm_end, vma->vm_start, vma->vm_end))
-    {
+    if (vma != cur_area &&
+        vmastart < vma->vm_end && vma->vm_start < vmaend)
       return -1;
-    }
     vma = vma->vm_next;
   }
-  /* End TODO*/
 
   return 0;
 }
@@ -127,62 +113,82 @@ int validate_overlap_vm_area(struct pcb_t *caller, int vmaid, addr_t vmastart, a
  */
 int inc_vma_limit(struct pcb_t *caller, int vmaid, addr_t inc_sz)
 {
-  struct vm_area_struct *cur_vma;
-  struct vm_rg_struct *newrg;
-  addr_t alignedsz;
-  addr_t old_end, new_end;
-
-  if (caller == NULL || caller->mm == NULL)
+  if (caller == NULL || caller->mm == NULL || inc_sz == 0)
     return -1;
 
-  cur_vma = get_vma_by_num(caller->mm, vmaid);
-  if (cur_vma == NULL)
+  struct vm_area_struct *cur_vma = get_vma_by_num(caller->mm, vmaid);
+  if (cur_vma == NULL || cur_vma->sbrk > cur_vma->vm_end ||
+      inc_sz > (addr_t)-1 - cur_vma->sbrk)
     return -1;
 
-#ifdef MM64
-  alignedsz = PAGING64_PAGE_ALIGNSZ(inc_sz);
-#else
-  alignedsz = PAGING_PAGE_ALIGNSZ(inc_sz);
-#endif
-
-  /* Region reserved for the new variable(s): [sbrk, sbrk + alignedsz) */
-  newrg = get_vm_area_node_at_brk(caller, vmaid, alignedsz);
+  struct vm_rg_struct *newrg = get_vm_area_node_at_brk(caller, vmaid, inc_sz);
   if (newrg == NULL)
     return -1;
 
-  /* Validate the planned area does not overlap another vma */
-  if (validate_overlap_vm_area(caller, vmaid, newrg->rg_start, newrg->rg_end) < 0)
+  addr_t new_sbrk = newrg->rg_end;
+  addr_t old_vm_end = cur_vma->vm_end;
+  addr_t new_vm_end = old_vm_end;
+  addr_t page_size;
+#ifdef MM64
+  page_size = PAGING64_PAGESZ;
+#else
+  page_size = PAGING_PAGESZ;
+#endif
+
+  if (newrg->rg_start < newrg->rg_end &&
+      validate_overlap_vm_area(caller, vmaid, newrg->rg_start, newrg->rg_end) != 0)
   {
     free(newrg);
-    return -1; /* Overlap and failed allocation */
+    return -1;
   }
 
-  old_end = cur_vma->vm_end;
-  new_end = newrg->rg_end;
-
-  /* Only the pages beyond what is already mapped need a fresh mapping;
-   * [sbrk, vm_end) may already be backed by a frame from a previous
-   * increase that overshot the exact sbrk due to page alignment. */
-  if (new_end > old_end)
+  if (new_sbrk > old_vm_end)
   {
-    addr_t map_bytes = new_end - old_end;
-    int incpgnum = (int)(map_bytes / PAGING64_PAGESZ);
-
-    if (vm_map_ram(caller, 0, 0, old_end, incpgnum, NULL) != 0)
+    addr_t missing = new_sbrk - old_vm_end;
+    addr_t page_count = missing / page_size + (missing % page_size != 0);
+    if (old_vm_end % page_size != 0 ||
+        page_count > ((addr_t)-1 - old_vm_end) / page_size ||
+        page_count > 0x7fffffffU)
     {
       free(newrg);
-      return -1; /* Not enough frames to back the new area */
+      return -1;
+    }
+
+    new_vm_end = old_vm_end + page_count * page_size;
+    if (validate_overlap_vm_area(caller, vmaid, old_vm_end, new_vm_end) != 0)
+    {
+      free(newrg);
+      return -1;
+    }
+
+    /*
+     * Quy ước mở rộng VMA:
+     * inc_sz là số byte ALLOC yêu cầu. Dùng phần còn dư [sbrk, vm_end)
+     * trước, rồi làm tròn phần thiếu theo kích thước trang.
+     *
+     * Nam (Paging): Chỉ ánh xạ thêm các trang bắt đầu từ vm_end cũ.
+     * Nếu ánh xạ thất bại, báo lỗi và hoàn tác các ánh xạ dở dang.
+     *
+     * Phước (Syscall): SYSMEM_INC_OP truyền inc_sz nguyên gốc, tìm đúng
+     * tiến trình theo PID và chuyển kết quả của inc_vma_limit() về __alloc().
+     *
+     * Khi thành công, hàm này cập nhật sbrk và cập nhật vm_end nếu có
+     * thêm trang. __alloc() dùng sbrk cũ làm đầu region và chỉ ghi
+     * symrgtbl sau khi syscall thành công. Nếu lỗi, giữ nguyên hai mốc.
+     */
+    int page_count_int = (int)page_count;
+    if (vm_map_ram(caller, cur_vma->vm_start, new_vm_end, old_vm_end,
+                   page_count_int, newrg) != 0)
+    {
+      fprintf(stderr, "[ERROR] inc_vma_limit: failed to map pages for VMA %d\n", vmaid);
+      free(newrg);
+      return -1;
     }
   }
 
-  cur_vma->vm_end = new_end;
-  cur_vma->sbrk = newrg->rg_end;
-
-  /* The reserved region becomes available for __alloc to hand out;
-   * attach it to this vma's own free list (not necessarily vma 0). */
-  newrg->rg_next = cur_vma->vm_freerg_list;
-  cur_vma->vm_freerg_list = newrg;
-
+  cur_vma->sbrk = new_sbrk;
+  cur_vma->vm_end = new_vm_end;
+  free(newrg);
   return 0;
 }
 

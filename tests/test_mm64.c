@@ -1,0 +1,447 @@
+/*
+ * tests/test_mm64.c
+ *
+ * Unit tests for the 64-bit, 5-level demand-paged page table
+ * (include/mm64.h, src/mm64.c) and its integration with src/mm-vm.c.
+ *
+ * Linked directly against src/mm64.c, src/mm-vm.c and src/mm-memphy.c
+ * (no mocks needed: these three files are self-contained once MM64 is
+ * defined). Build target: `make test-mm64`.
+ */
+#include "mm64.h"
+#include "common.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+
+/* ------------------------------------------------------------------ */
+/* Fixtures                                                            */
+/* ------------------------------------------------------------------ */
+
+/* Builds a pcb_t/krnl_t/mm_struct trio backed by a RAM of `nframes` 4KB
+ * frames. Caller must call teardown_fixture() when done. */
+static void setup_fixture(struct pcb_t *proc, struct krnl_t *krnl,
+                           struct mm_struct *mm, struct memphy_struct *mram,
+                           int nframes)
+{
+  memset(proc, 0, sizeof(*proc));
+  memset(krnl, 0, sizeof(*krnl));
+  memset(mram, 0, sizeof(*mram));
+
+  assert(init_memphy(mram, (addr_t)nframes * PAGING64_PAGESZ, 0) == 0);
+
+  krnl->mram = mram;
+  proc->krnl = krnl;
+
+  assert(init_mm(mm, proc) == 0);
+  proc->mm = mm;
+}
+
+static void teardown_fixture(struct mm_struct *mm, struct memphy_struct *mram)
+{
+  struct vm_area_struct *vma = mm->mmap;
+  struct pgn_t *pg = mm->fifo_pgn;
+
+  mm64_free_tables(mm);
+
+  while (pg != NULL)
+  {
+    struct pgn_t *next_pg = pg->pg_next;
+    free(pg);
+    pg = next_pg;
+  }
+  mm->fifo_pgn = NULL;
+
+  while (vma != NULL)
+  {
+    struct vm_area_struct *next_vma = vma->vm_next;
+    struct vm_rg_struct *rg = vma->vm_freerg_list;
+
+    while (rg != NULL)
+    {
+      struct vm_rg_struct *next_rg = rg->rg_next;
+      free(rg);
+      rg = next_rg;
+    }
+    free(vma);
+    vma = next_vma;
+  }
+
+  /* Return every frame handed out by alloc_pages_range()/vm_map_ram()
+   * back to the free list so MEMPHY_dump()/leak checks stay clean. */
+  {
+    struct framephy_struct *used = mram->used_fp_list;
+    while (used != NULL)
+    {
+      struct framephy_struct *next = used->fp_next;
+      MEMPHY_put_freefp(mram, used->fpn);
+      free(used);
+      used = next;
+    }
+    mram->used_fp_list = NULL;
+  }
+
+  {
+    struct framephy_struct *free_fp = mram->free_fp_list;
+    while (free_fp != NULL)
+    {
+      struct framephy_struct *next = free_fp->fp_next;
+      free(free_fp);
+      free_fp = next;
+    }
+  }
+  free(mram->storage);
+}
+
+/* ------------------------------------------------------------------ */
+/* 1. Address decomposition (PDF example + round-trip)                */
+/* ------------------------------------------------------------------ */
+
+static void test_address_decompose(void)
+{
+  addr_t pgd, p4d, pud, pmd, pt;
+
+  /* Worked example from the assignment PDF */
+  assert(get_pd_from_address(0x39ffe1d9c9000ULL, &pgd, &p4d, &pud, &pmd, &pt) == 0);
+  assert(pgd == 0x03);
+  assert(p4d == 0x13f);
+  assert(pud == 0x1f8);
+  assert(pmd == 0x0ec);
+  assert(pt  == 0x1c9);
+
+  /* Round trip: rebuild the address from the 5 indices and the page number */
+  {
+    addr_t pgn = PAGING64_PGN(0x39ffe1d9c9000ULL);
+    addr_t rebuilt = PAGING64_PGN_TO_ADDR(pgn);
+    assert(rebuilt == (0x39ffe1d9c9000ULL & ~(addr_t)(PAGING64_PAGESZ - 1)));
+  }
+
+  /* get_pd_from_pagenum must agree with get_pd_from_address */
+  {
+    addr_t pgn = PAGING64_PGN(0x39ffe1d9c9000ULL);
+    addr_t pgd2, p4d2, pud2, pmd2, pt2;
+    assert(get_pd_from_pagenum(pgn, &pgd2, &p4d2, &pud2, &pmd2, &pt2) == 0);
+    assert(pgd2 == pgd && p4d2 == p4d && pud2 == pud && pmd2 == pmd && pt2 == pt);
+  }
+
+  printf("test_address_decompose: OK\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* 2. Canonical address check and user/kernel separation              */
+/* ------------------------------------------------------------------ */
+
+static void test_canonical_and_user_kernel(void)
+{
+  struct pcb_t proc; struct krnl_t krnl; struct mm_struct mm; struct memphy_struct mram;
+  uint64_t paddr;
+  uint64_t noncanon = 0x12345678ULL | (0x55ULL << 56); /* top byte neither 0x00 nor 0xff */
+  uint64_t kern_addr = KERNEL_BASE_ADDR + 0x1000ULL;    /* canonical, but kernel space */
+
+  setup_fixture(&proc, &krnl, &mm, &mram, 8);
+
+  assert(!paging64_is_canonical(noncanon));
+  assert(mm64_translate(&mm, noncanon, 1, &paddr) == MM64_ERR_NONCANONICAL);
+
+  assert(paging64_is_canonical(kern_addr));
+  assert(!paging64_is_user_addr(kern_addr));
+  /* user_mode=1: must be rejected before any page-table walk */
+  assert(mm64_translate(&mm, kern_addr, 1, &paddr) == MM64_ERR_KERNEL);
+  /* user_mode=0 (kernel itself accessing it): not a KERNEL fault, falls
+   * through to UNMAPPED since nothing has been mapped there yet */
+  assert(mm64_translate(&mm, kern_addr, 0, &paddr) == MM64_ERR_UNMAPPED);
+
+  teardown_fixture(&mm, &mram);
+  printf("test_canonical_and_user_kernel: OK\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* 3. Unmapped translation + demand allocation of the table tree       */
+/* ------------------------------------------------------------------ */
+
+static void test_translate_unmapped_and_demand_alloc(void)
+{
+  struct pcb_t proc; struct krnl_t krnl; struct mm_struct mm; struct memphy_struct mram;
+  struct framephy_struct *frm_lst = NULL;
+  struct vm_rg_struct mapped_rg;
+  uint64_t paddr;
+  struct mm64_tbl_stats st;
+  addr_t vaddr = 0x1000; /* page 1, well within user space */
+
+  setup_fixture(&proc, &krnl, &mm, &mram, 8);
+
+  /* Nothing mapped yet: must fault, not crash */
+  assert(mm64_translate(&mm, vaddr, 1, &paddr) == MM64_ERR_UNMAPPED);
+
+  /* Map exactly one page on demand */
+  assert((int)alloc_pages_range(&proc, 1, &frm_lst) == 0);
+  assert(frm_lst != NULL);
+  assert(vmap_page_range(&proc, vaddr, 1, frm_lst, &mapped_rg) == 1);
+
+  assert(mm64_translate(&mm, vaddr, 1, &paddr) == 0);
+  assert(paddr == frm_lst->fpn * PAGING64_PAGESZ);
+
+  /* A single mapped page must create exactly one table per level */
+  mm64_get_tbl_stats(&mm, &st);
+  assert(st.tables[0] == 1 && st.tables[1] == 1 && st.tables[2] == 1 &&
+         st.tables[3] == 1 && st.tables[4] == 1);
+  assert(st.mapped_pages == 1);
+  assert(st.swapped_pages == 0);
+
+  free(frm_lst);
+  teardown_fixture(&mm, &mram);
+  printf("test_translate_unmapped_and_demand_alloc: OK\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* 4. FPN range limit (Fig.6: 13-bit field, max 8191)                  */
+/* ------------------------------------------------------------------ */
+
+static void test_fpn_range_limit(void)
+{
+  struct pcb_t proc; struct krnl_t krnl; struct mm_struct mm; struct memphy_struct mram;
+  uint64_t paddr;
+  addr_t vaddr = 0x2000;
+  addr_t pgn = PAGING64_PGN(vaddr);
+  addr_t pte_before, pte_after;
+
+  setup_fixture(&proc, &krnl, &mm, &mram, 1);
+
+  /* fpn == 8191 (max) must succeed */
+  assert(pte_set_fpn(&mm, pgn, 8191, &proc) == 0);
+  assert(mm64_translate(&mm, vaddr, 1, &paddr) == 0);
+  assert(paddr == 8191ULL * PAGING64_PAGESZ);
+
+  pte_before = pte_get_entry(&mm, pgn, &proc);
+
+  /* fpn == 8192 (one past max) must be rejected and leave the PTE as-is */
+  assert(pte_set_fpn(&mm, pgn, 8192, &proc) == MM64_ERR_FPN_RANGE);
+  pte_after = pte_get_entry(&mm, pgn, &proc);
+  assert(pte_before == pte_after);
+
+  teardown_fixture(&mm, &mram);
+  printf("test_fpn_range_limit: OK\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* 5. Swap flow: present -> swapped -> MM64_ERR_SWAPPED                */
+/* ------------------------------------------------------------------ */
+
+static void test_swap_flow(void)
+{
+  struct pcb_t proc; struct krnl_t krnl; struct mm_struct mm; struct memphy_struct mram;
+  uint64_t paddr;
+  addr_t vaddr = 0x3000;
+  addr_t pgn = PAGING64_PGN(vaddr);
+  addr_t pte;
+
+  setup_fixture(&proc, &krnl, &mm, &mram, 2);
+
+  assert(pte_set_fpn(&mm, pgn, 5, &proc) == 0);
+  assert(mm64_translate(&mm, vaddr, 1, &paddr) == 0);
+
+  assert(pte_set_swap(&proc, pgn, 2, 100) == 0);
+  assert(mm64_translate(&mm, vaddr, 1, &paddr) == MM64_ERR_SWAPPED);
+
+  pte = pte_get_entry(&mm, pgn, &proc);
+  assert(!PTE64_IS_PRESENT(pte));
+  assert(PTE64_IS_SWAPPED(pte));
+  assert(PTE64_GETVAL(pte, PAGING64_PTE_SWPTYP_MASK, PAGING_PTE_SWPTYP_LOBIT) == 2);
+  assert(PTE64_GETVAL(pte, PAGING64_PTE_SWPOFF_MASK, PAGING_PTE_SWPOFF_LOBIT) == 100);
+
+  teardown_fixture(&mm, &mram);
+  printf("test_swap_flow: OK\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* 6. Access statistics (translations / faults / table_reads / data)   */
+/* ------------------------------------------------------------------ */
+
+static void test_translate_statistics(void)
+{
+  struct pcb_t proc; struct krnl_t krnl; struct mm_struct mm; struct memphy_struct mram;
+  uint64_t paddr;
+  struct mm64_acc_stats acc;
+  addr_t ok_vaddr[2] = {0x4000, 0x5000}; /* 2 distinct pages, mapped */
+  addr_t pgn0 = PAGING64_PGN(ok_vaddr[0]);
+  addr_t pgn1 = PAGING64_PGN(ok_vaddr[1]);
+
+  setup_fixture(&proc, &krnl, &mm, &mram, 4);
+
+  assert(pte_set_fpn(&mm, pgn0, 0, &proc) == 0);
+  assert(pte_set_fpn(&mm, pgn1, 1, &proc) == 0);
+
+  mm64_reset_acc_stats();
+
+  /* 6 successful translations: 3 on each of the 2 mapped pages */
+  for (int i = 0; i < 3; i++)
+  {
+    assert(mm64_translate(&mm, ok_vaddr[0], 1, &paddr) == 0);
+    assert(mm64_translate(&mm, ok_vaddr[1], 1, &paddr) == 0);
+  }
+  /* 4 failed translations: unmapped page, and a kernel address */
+  assert(mm64_translate(&mm, 0x6000, 1, &paddr) == MM64_ERR_UNMAPPED);
+  assert(mm64_translate(&mm, 0x6000, 1, &paddr) == MM64_ERR_UNMAPPED);
+  assert(mm64_translate(&mm, KERNEL_BASE_ADDR, 1, &paddr) == MM64_ERR_KERNEL);
+  assert(mm64_translate(&mm, KERNEL_BASE_ADDR, 1, &paddr) == MM64_ERR_KERNEL);
+
+  mm64_get_acc_stats(&acc);
+  assert(acc.translations == 10); /* 6 ok + 4 fault */
+  assert(acc.faults == 4);
+  assert(acc.data_access == 6);
+  /* Each of the 6 successful translations reads all 5 levels (6*5=30).
+   * 0x6000 shares the same PGD/P4D/PUD/PMD branch as the two mapped
+   * pages (only the PT index differs), so those 4 upper levels already
+   * exist; the walk only finds a hole at the last level (the PTE
+   * itself), so each unmapped fault still reads all 5 levels (2*5=10).
+   * The kernel faults are rejected before any table read (0). */
+  assert(acc.table_reads == 30 + 10);
+
+  teardown_fixture(&mm, &mram);
+  printf("test_translate_statistics: OK\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* 7. Table stats across several branches, then mm64_free_tables       */
+/* ------------------------------------------------------------------ */
+
+static void test_tbl_stats_and_free(void)
+{
+  struct pcb_t proc; struct krnl_t krnl; struct mm_struct mm; struct memphy_struct mram;
+  struct mm64_tbl_stats st;
+  /* Two pages far enough apart to land in different PGD branches */
+  addr_t vaddr_a = 0x1000;                         /* PGD index 0 */
+  addr_t vaddr_b = (addr_t)1 << 48;                /* PGD index 1 */
+  addr_t pgn_a = PAGING64_PGN(vaddr_a);
+  addr_t pgn_b = PAGING64_PGN(vaddr_b);
+
+  setup_fixture(&proc, &krnl, &mm, &mram, 4);
+
+  assert(pte_set_fpn(&mm, pgn_a, 0, &proc) == 0);
+  assert(pte_set_fpn(&mm, pgn_b, 1, &proc) == 0);
+
+  mm64_get_tbl_stats(&mm, &st);
+  /* 1 shared PGD, but 2 separate branches below it */
+  assert(st.tables[0] == 1);
+  assert(st.tables[1] == 2 && st.tables[2] == 2 && st.tables[3] == 2 && st.tables[4] == 2);
+  assert(st.bytes == (uint64_t)(1 + 2 + 2 + 2 + 2) * PAGING64_PAGESZ);
+  assert(st.mapped_pages == 2);
+
+  mm64_free_tables(&mm);
+  assert(mm.pgd == NULL);
+
+  /* Stats on a freed tree must report all-zero, not crash */
+  mm64_get_tbl_stats(&mm, &st);
+  assert(st.tables[0] == 0 && st.bytes == 0 && st.mapped_pages == 0);
+
+  /* A translate on the now-empty mm must fail cleanly (no page table at all) */
+  {
+    uint64_t paddr;
+    assert(mm64_translate(&mm, vaddr_a, 1, &paddr) == MM64_ERR_INVAL);
+  }
+
+  /* mm.pgd is NULL already; skip the pgd-walking part of teardown */
+  teardown_fixture(&mm, &mram);
+  printf("test_tbl_stats_and_free: OK\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* 8. alloc_pages_range rolls back frames when RAM runs out            */
+/* ------------------------------------------------------------------ */
+
+static void test_alloc_pages_range_rollback(void)
+{
+  struct pcb_t proc; struct krnl_t krnl; struct mm_struct mm; struct memphy_struct mram;
+  struct framephy_struct *frm_lst = NULL;
+  addr_t drained[16];
+  int drained_before, drained_after, i;
+
+  setup_fixture(&proc, &krnl, &mm, &mram, 3); /* only 3 frames available */
+
+  /* Drain the free list completely to learn exactly how many frames RAM
+   * has, then hand every one of them back (order does not matter). */
+  drained_before = 0;
+  while (drained_before < 16 && MEMPHY_get_freefp(&mram, &drained[drained_before]) == 0)
+    drained_before++;
+  assert(drained_before == 3);
+  for (i = 0; i < drained_before; i++)
+    assert(MEMPHY_put_freefp(&mram, drained[i]) == 0);
+
+  /* Ask for more than RAM has: must fail and give back every frame taken,
+   * leaking none into used_fp_list and none lost. */
+  assert((int)alloc_pages_range(&proc, 10, &frm_lst) != 0);
+  assert(frm_lst == NULL);
+  assert(mram.used_fp_list == NULL);
+
+  drained_after = 0;
+  while (drained_after < 16 && MEMPHY_get_freefp(&mram, &drained[drained_after]) == 0)
+    drained_after++;
+  assert(drained_after == drained_before);
+  for (i = 0; i < drained_after; i++)
+    assert(MEMPHY_put_freefp(&mram, drained[i]) == 0);
+
+  teardown_fixture(&mm, &mram);
+  printf("test_alloc_pages_range_rollback: OK\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* 9. inc_vma_limit: growth only maps the newly needed pages           */
+/* ------------------------------------------------------------------ */
+
+static void test_inc_vma_limit(void)
+{
+  struct pcb_t proc; struct krnl_t krnl; struct mm_struct mm; struct memphy_struct mram;
+  struct vm_area_struct *vma0;
+  uint64_t paddr;
+
+  setup_fixture(&proc, &krnl, &mm, &mram, 8);
+
+  vma0 = get_vma_by_num(&mm, 0);
+  assert(vma0 != NULL);
+  assert(vma0->vm_start == 0 && vma0->vm_end == 0 && vma0->sbrk == 0);
+
+  /* Ask for 100 bytes: rounds up to exactly 1 page */
+  assert(inc_vma_limit(&proc, 0, 100) == 0);
+  assert(vma0->vm_end == PAGING64_PAGESZ);
+  assert(vma0->sbrk == PAGING64_PAGESZ);
+  assert(vma0->vm_freerg_list != NULL);
+  assert(vma0->vm_freerg_list->rg_start == 0);
+  assert(vma0->vm_freerg_list->rg_end == PAGING64_PAGESZ);
+
+  /* Ask for another 100 bytes: a brand-new page, [4096, 8192) */
+  assert(inc_vma_limit(&proc, 0, 100) == 0);
+  assert(vma0->vm_end == 2 * PAGING64_PAGESZ);
+  assert(vma0->sbrk == 2 * PAGING64_PAGESZ);
+
+  /* Both pages must now be mapped and translatable */
+  assert(mm64_translate(&mm, 0, 1, &paddr) == 0);
+  assert(mm64_translate(&mm, PAGING64_PAGESZ, 1, &paddr) == 0);
+  /* The page right after is still unmapped */
+  assert(mm64_translate(&mm, 2 * PAGING64_PAGESZ, 1, &paddr) == MM64_ERR_UNMAPPED);
+
+  /* Defensive rejects */
+  assert(inc_vma_limit(NULL, 0, 100) == -1);
+  assert(inc_vma_limit(&proc, 99 /* no such vma */, 100) == -1);
+
+  teardown_fixture(&mm, &mram);
+  printf("test_inc_vma_limit: OK\n");
+}
+
+/* ------------------------------------------------------------------ */
+
+int main(void)
+{
+  test_address_decompose();
+  test_canonical_and_user_kernel();
+  test_translate_unmapped_and_demand_alloc();
+  test_fpn_range_limit();
+  test_swap_flow();
+  test_translate_statistics();
+  test_tbl_stats_and_free();
+  test_alloc_pages_range_rollback();
+  test_inc_vma_limit();
+
+  printf("ALL test_mm64 TESTS PASSED\n");
+  return 0;
+}

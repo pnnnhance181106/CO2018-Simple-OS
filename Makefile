@@ -81,6 +81,15 @@ HEADER = $(wildcard $(INCLUDE)/*.h)
 all: os
 #mem sched os
 
+.PHONY: test-region
+test-region: $(OBJ) $(SRC)/syscalltbl.lst
+	$(CC) $(INC) -std=gnu11 -g -ffunction-sections -fdata-sections \
+		src/libmem.c src/mm-vm.c src/syscall.c src/sys_mem.c \
+		src/sys_listsyscall.c tests/test_vm_region_list.c \
+		-Wl,--gc-sections $(LIB) \
+		-o $(OBJ)/test_vm_region_list
+	./$(OBJ)/test_vm_region_list
+
 # Just compile memory management modules
 mem: $(MEM_OBJ)
 	$(MAKE) $(LFLAGS) $(MEM_OBJ) -o mem $(LIB)
@@ -99,14 +108,13 @@ $(OBJ)/dma_c_testbench_dma.o: src/dma_c_testbench.cpp ${HEADER} $(OBJ)
 	$(CXX_MAKE) $(CXXFLAGS) -DDEBUG_ENABLED=1 -DDMA_MAIN=1 $< -o $@
 
 # Compile syscall
-syscalltbl.lst: $(SRC)/syscall.tbl
-	@echo $(OS_OBJ)
-	chmod +x $(SRC)/syscalltbl.sh
-	$(SRC)/syscalltbl.sh $< $(SRC)/$@
-#	mv $(OBJ)/syscalltbl.lst $(INCLUDE)/
+$(SRC)/syscalltbl.lst: $(SRC)/syscall.tbl
+	@awk '$$1 ~ /^[0-9]+$$/ && NF >= 3 { print $$1, $$3 }' $< | \
+		sort -n | \
+		awk '{ printf "__SYSCALL(%s, %s)\n", $$1, $$2 }' > $@
 
 # Compile the whole OS simulation
-os: $(OBJ) syscalltbl.lst $(OS_OBJ)
+os: $(OBJ) $(SRC)/syscalltbl.lst $(OS_OBJ)
 	$(CXX) $(LFLAGS) $(OS_OBJ) -o os $(LIB) -lpthread
 
 $(OBJ)/%.o: %.c ${HEADER} $(OBJ)
@@ -133,5 +141,13 @@ $(OBJ):
 
 clean:
 	rm -f $(SRC)/*.lst
-	rm -f $(OBJ)/*.o os sched mem pdg dma_testbench *.vcd
+	rm -f $(OBJ)/*.o $(OBJ)/test_vm_region_list $(OBJ)/test_vm_region_list.exe os sched mem pdg dma_testbench *.vcd
 	rm -rf $(OBJ)
+
+.PHONY: test-mm64
+test-mm64: $(OBJ)
+	$(CC) $(INC) -std=gnu11 -g -DMM64 -ffunction-sections -fdata-sections \
+		src/mm64.c src/mm-vm.c src/mm-memphy.c tests/test_mm64.c \
+		-Wl,--gc-sections $(LIB) \
+		-o $(OBJ)/test_mm64
+	./$(OBJ)/test_mm64

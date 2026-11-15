@@ -1,4 +1,5 @@
 #ifndef MM_H
+#define MM_H
 
 #include "common.h"
 #include "bitops.h"
@@ -98,9 +99,11 @@ extern "C" {
 #define PAGING_PTE_SWPTYP(pte)  GETVAL(pte, PAGING_PTE_SWPTYP_MASK, PAGING_PTE_SWPTYP_LOBIT)
 
 /* Memory range operator */
-/* TODO implement the INCLUDE and OVERLAP checking mechanism */
-#define INCLUDE(x1,x2,y1,y2) (0)
-#define OVERLAP(x1,x2,y1,y2) (0)
+/* Ranges are treated as half-open: [x1,x2) and [y1,y2) */
+/* INCLUDE: does [x1,x2) lie entirely inside [y1,y2) ? */
+#define INCLUDE(x1,x2,y1,y2) ((x1)>=(y1) && (x2)<=(y2))
+/* OVERLAP: do [x1,x2) and [y1,y2) intersect ? */
+#define OVERLAP(x1,x2,y1,y2) ((x1)<(y2) && (y1)<(x2))
 
 /* VM region prototypes */
 struct vm_rg_struct * init_vm_rg(addr_t rg_start, addr_t rg_end);

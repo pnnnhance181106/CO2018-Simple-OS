@@ -8,6 +8,9 @@
  * for the sole purpose of studying while attending the course CO2018.
  */
 
+#ifndef SYSCALL_H
+#define SYSCALL_H
+
 #include "common.h"
 
 
@@ -41,3 +44,9 @@ int libsyscall(struct pcb_t*, uint32_t, arg_t, arg_t, arg_t);
 int _syscall(struct krnl_t*, uint32_t, uint32_t, struct sc_regs*);
 int __sys_ni_syscall(struct krnl_t*, struct sc_regs*);
 
+
+/* Kernel-only PCB lifecycle hooks; register before enqueue, unregister before free. */
+int syscall_register_process(struct pcb_t *proc);
+int syscall_unregister_process(struct pcb_t *proc);
+
+#endif /* SYSCALL_H */

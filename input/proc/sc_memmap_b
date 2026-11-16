@@ -1,0 +1,6 @@
+20 5
+alloc 100 1
+write 255 1 0
+read 1 0 0
+free 1
+syscall 0

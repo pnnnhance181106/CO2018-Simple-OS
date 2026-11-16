@@ -54,6 +54,19 @@ int MEMPHY_write(struct memphy_struct *mp, addr_t addr, BYTE value)
   return 0;
 }
 
+#ifdef MM64
+/* Region-list tests use a mocked paging backend, not actual translations. */
+int mm64_translate(struct mm_struct *mm, uint64_t vaddr, int user_mode,
+                   uint64_t *paddr)
+{
+  (void)mm;
+  (void)vaddr;
+  (void)user_mode;
+  (void)paddr;
+  return -1;
+}
+#endif
+
 int print_pgtbl(struct pcb_t *caller, addr_t start, addr_t end)
 {
   (void)caller;
@@ -396,6 +409,9 @@ static void test_alloc_growth_updates_symbol_after_syscall(void)
   mlq_ready[0].proc[0] = &decoy;
   mlq_ready[0].size = 1;
 
+  assert(syscall_register_process(&caller) == 0);
+  assert(syscall_register_process(&decoy) == 0);
+
   mapping_result = (addr_t)-1;
   assert(__alloc(&caller, 0, 5, 3000, &address) == -1);
   assert(mm.symrgtbl[5].rg_start == 0 && mm.symrgtbl[5].rg_end == 0);
@@ -411,6 +427,8 @@ static void test_alloc_growth_updates_symbol_after_syscall(void)
   assert(mapped_start == 0);
   assert(mapped_pages == (int)(expected_vm_end / TEST_PAGE_SIZE));
   assert(decoy_vma.sbrk == 0 && decoy_vma.vm_end == 0);
+  assert(syscall_unregister_process(&caller) == 0);
+  assert(syscall_unregister_process(&decoy) == 0);
 }
 
 int main(void)

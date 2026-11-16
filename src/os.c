@@ -9,6 +9,7 @@
  * System OS module
  */
 #include "cpu.h"
+#include "syscall.h"
 #include "timer.h"
 #include "sched.h"
 #include "loader.h"
@@ -23,13 +24,14 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 
 #include "sysbus.h"
 #include "dpi_rtl.h"
 
 static int time_slot;
 static int num_cpus;
-static int done = 0;
+static atomic_int done = 0;
 static struct krnl_t os;
 
 #ifdef MM_PAGING
@@ -73,14 +75,14 @@ static void * cpu_routine(void * args) {
 			/* No process is running, the we load new process from
 		 	* ready queue */
 			proc = get_proc();
-			if (proc == NULL) {
-                           next_slot(timer_id);
-                           continue; /* First load failed. skip dummy load */
-                        }
 		}else if (proc->pc == proc->code->size) {
 			/* The porcess has finish it job */
 			printf("\tCPU %d: Processed %2d has finished\n",
 				id ,proc->pid);
+			if (syscall_unregister_process(proc) != 0) {
+				fprintf(stderr, "Cannot unregister PID %u\n", proc->pid);
+				exit(EXIT_FAILURE);
+			}
 			free(proc);
 			proc = get_proc();
 			time_left = 0;
@@ -93,11 +95,15 @@ static void * cpu_routine(void * args) {
 		}
 		
 		/* Recheck process status after loading new process */
-		if (proc == NULL && done) {
-			/* No process to run, exit */
-			printf("\tCPU %d stopped\n", id);
-			break;
-		}else if (proc == NULL) {
+		if (proc == NULL && atomic_load(&done)) {
+			/* Loader is finished. Recheck after observing its final enqueue. */
+			proc = get_proc();
+			if (proc == NULL) {
+				printf("\tCPU %d stopped\n", id);
+				break;
+			}
+		}
+		if (proc == NULL) {
 			/* There may be new processes to run in
 			 * next time slots, just skip current slot */
 			next_slot(timer_id);
@@ -162,7 +168,10 @@ static void * ld_routine(void * args) {
 	os.mswp = mswp;
 	os.active_mswp = active_mswp;
 	os.mm = (struct mm_struct*)malloc(sizeof(struct mm_struct));
-	init_mm(os.mm, NULL);
+	if (os.mm == NULL || init_mm(os.mm, NULL) != 0) {
+		fprintf(stderr, "Cannot initialize kernel memory\n");
+		exit(EXIT_FAILURE);
+	}
 	while (i < num_processes) {
 		struct pcb_t * proc = load(ld_processes.path[i]);
 		proc->krnl = &os;
@@ -175,10 +184,17 @@ static void * ld_routine(void * args) {
 	}
 #ifdef MM_PAGING
 	proc->mm = (struct mm_struct*)malloc(sizeof(struct mm_struct));
-	init_mm(proc->mm, proc);
+	if (proc->mm == NULL || init_mm(proc->mm, proc) != 0) {
+		fprintf(stderr, "Cannot initialize memory for PID %u\n", proc->pid);
+		exit(EXIT_FAILURE);
+	}
 #endif
 		printf("\tLoaded a process at %s, PID: %d PRIO: %ld\n",
 			ld_processes.path[i], proc->pid, ld_processes.prio[i]);
+		if (syscall_register_process(proc) != 0) {
+			fprintf(stderr, "Cannot register PID %u\n", proc->pid);
+			exit(EXIT_FAILURE);
+		}
 		add_proc(proc);
 		free(ld_processes.path[i]);
 		i++;
@@ -186,7 +202,7 @@ static void * ld_routine(void * args) {
 	}
 	free(ld_processes.path);
 	free(ld_processes.start_time);
-	done = 1;
+	atomic_store(&done, 1);
 	detach_event(timer_id);
 	pthread_exit(NULL);
 }

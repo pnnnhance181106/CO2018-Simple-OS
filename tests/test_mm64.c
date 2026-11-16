@@ -505,6 +505,36 @@ static void test_kmalloc_contiguous_frames(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* 11. page memory access via pg_getval/pg_setval + region I/O        */
+/* ------------------------------------------------------------------ */
+
+static void test_pg_getval_setval_and_region_io(void)
+{
+  struct pcb_t proc; struct krnl_t krnl; struct mm_struct mm; struct memphy_struct mram;
+  BYTE got = 0;
+  const BYTE pattern = 0x5a;
+  const addr_t region_start = 0x3000;
+  const addr_t region_size = 64;
+
+  setup_fixture(&proc, &krnl, &mm, &mram, 4);
+
+  assert(pte_set_fpn(&mm, PAGING64_PGN(region_start), 0, &proc) == 0);
+  mm.symrgtbl[0].rg_start = region_start;
+  mm.symrgtbl[0].rg_end = region_start + region_size;
+
+  assert(pg_setval(&mm, (int)region_start, pattern, &proc) == 0);
+  assert(pg_getval(&mm, (int)region_start, &got, &proc) == 0);
+  assert(got == pattern);
+
+  assert(__write(&proc, 0, 0, 7, 0x33) == 0);
+  assert(__read(&proc, 0, 0, 7, &got) == 0);
+  assert(got == 0x33);
+
+  teardown_fixture(&mm, &mram);
+  printf("test_pg_getval_setval_and_region_io: OK\n");
+}
+
+/* ------------------------------------------------------------------ */
 
 int main(void)
 {
@@ -518,6 +548,7 @@ int main(void)
   test_alloc_pages_range_rollback();
   test_inc_vma_limit();
   test_kmalloc_contiguous_frames();
+  test_pg_getval_setval_and_region_io();
 
   printf("ALL test_mm64 TESTS PASSED\n");
   return 0;

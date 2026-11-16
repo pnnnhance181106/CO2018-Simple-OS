@@ -235,6 +235,101 @@ int MEMPHY_get_freefp(struct memphy_struct *mp, addr_t *retfpn)
 }
 
 /*
+ * Reserve a physically contiguous run of free frames, bounded by max_fpn.
+ * The bitmap and list update share the free-frame lock so other allocators
+ * cannot take part of the run during the operation.
+ */
+int MEMPHY_get_freefp_range(struct memphy_struct *mp, int page_count,
+                            addr_t max_fpn, addr_t *first_fpn)
+{
+   struct framephy_struct **link;
+   struct framephy_struct *fp;
+   unsigned char *available;
+   addr_t frame_count, highest_fpn, start_fpn;
+   size_t bitmap_size;
+   int found = 0, run_length = 0;
+
+   if (mp == NULL || first_fpn == NULL || page_count <= 0 || mp->maxsz <= 0)
+      return -1;
+
+   frame_count = (addr_t)mp->maxsz / MEMPHY_PAGESZ;
+   if ((addr_t)page_count > frame_count)
+      return -1;
+
+   highest_fpn = frame_count - 1;
+   if (max_fpn < highest_fpn)
+      highest_fpn = max_fpn;
+   if ((addr_t)page_count - 1 > highest_fpn)
+      return -1;
+
+   bitmap_size = (size_t)(frame_count / 8 + (frame_count % 8 != 0));
+   available = (unsigned char *)calloc(bitmap_size, sizeof(*available));
+   if (available == NULL)
+      return -1;
+
+   pthread_mutex_lock(&memphy_lock);
+   for (fp = mp->free_fp_list; fp != NULL; fp = fp->fp_next)
+   {
+      if (fp->fpn < frame_count && fp->fpn <= highest_fpn)
+         available[fp->fpn / 8] |= (unsigned char)(1U << (fp->fpn % 8));
+   }
+
+   for (start_fpn = 0; start_fpn <= highest_fpn; start_fpn++)
+   {
+      if ((available[start_fpn / 8] &
+           (unsigned char)(1U << (start_fpn % 8))) != 0)
+      {
+         run_length++;
+         if (run_length == page_count)
+         {
+            start_fpn -= (addr_t)page_count - 1;
+            found = 1;
+            break;
+         }
+      }
+      else
+         run_length = 0;
+   }
+
+   if (found)
+   {
+      int run_frames = 0;
+
+      for (fp = mp->free_fp_list; fp != NULL; fp = fp->fp_next)
+      {
+         if (fp->fpn >= start_fpn &&
+             fp->fpn - start_fpn < (addr_t)page_count)
+            run_frames++;
+      }
+
+      if (run_frames != page_count)
+         found = 0;
+   }
+
+   if (found)
+   {
+      link = &mp->free_fp_list;
+      while (*link != NULL)
+      {
+         fp = *link;
+         if (fp->fpn >= start_fpn &&
+             fp->fpn - start_fpn < (addr_t)page_count)
+         {
+            *link = fp->fp_next;
+            free(fp);
+         }
+         else
+            link = &fp->fp_next;
+      }
+      *first_fpn = start_fpn;
+   }
+   pthread_mutex_unlock(&memphy_lock);
+
+   free(available);
+   return found ? 0 : -1;
+}
+
+/*
  *  MEMPHY_dump - print the non-zero bytes of the device
  *  @mp: memphy struct
  */
@@ -280,6 +375,55 @@ int MEMPHY_put_freefp(struct memphy_struct *mp, addr_t fpn)
    pthread_mutex_lock(&memphy_lock);
    newnode->fp_next = mp->free_fp_list;
    mp->free_fp_list = newnode;
+   pthread_mutex_unlock(&memphy_lock);
+
+   return 0;
+}
+
+/* Return a contiguous run to the free-frame list as one operation. */
+int MEMPHY_put_freefp_range(struct memphy_struct *mp, addr_t first_fpn,
+                            int page_count)
+{
+   struct framephy_struct *head = NULL;
+   addr_t frame_count, offset;
+
+   if (mp == NULL || page_count <= 0 || mp->maxsz <= 0)
+      return -1;
+
+   frame_count = (addr_t)mp->maxsz / MEMPHY_PAGESZ;
+   if (first_fpn >= frame_count ||
+       (addr_t)page_count > frame_count - first_fpn)
+      return -1;
+
+   for (offset = 0; offset < (addr_t)page_count; offset++)
+   {
+      struct framephy_struct *node =
+          (struct framephy_struct *)malloc(sizeof(*node));
+      if (node == NULL)
+      {
+         while (head != NULL)
+         {
+            struct framephy_struct *next = head->fp_next;
+            free(head);
+            head = next;
+         }
+         return -1;
+      }
+
+      node->fpn = first_fpn + offset;
+      node->owner = NULL;
+      node->fp_next = head;
+      head = node;
+   }
+
+   pthread_mutex_lock(&memphy_lock);
+   while (head != NULL)
+   {
+      struct framephy_struct *next = head->fp_next;
+      head->fp_next = mp->free_fp_list;
+      mp->free_fp_list = head;
+      head = next;
+   }
    pthread_mutex_unlock(&memphy_lock);
 
    return 0;

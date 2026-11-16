@@ -403,6 +403,7 @@ static void test_inc_vma_limit(void)
 {
   struct pcb_t proc; struct krnl_t krnl; struct mm_struct mm; struct memphy_struct mram;
   struct vm_area_struct *vma0;
+  struct vm_rg_struct *freelist_before;
   uint64_t paddr;
 
   setup_fixture(&proc, &krnl, &mm, &mram, 8);
@@ -410,29 +411,45 @@ static void test_inc_vma_limit(void)
   vma0 = get_vma_by_num(&mm, 0);
   assert(vma0 != NULL);
   assert(vma0->vm_start == 0 && vma0->vm_end == 0 && vma0->sbrk == 0);
+  freelist_before = vma0->vm_freerg_list; /* init_mm seeds an empty [0,0) node */
 
-  /* Ask for 100 bytes: rounds up to exactly 1 page */
+  /* Convention: sbrk advances by the exact byte count requested, vm_end is
+   * rounded up to a page boundary, and the free list is left untouched
+   * (__alloc uses the old sbrk as the region start itself); it must stay
+   * exactly as init_mm left it. */
+
+  /* 100 bytes: sbrk=100, one page mapped */
   assert(inc_vma_limit(&proc, 0, 100) == 0);
+  assert(vma0->sbrk == 100);
   assert(vma0->vm_end == PAGING64_PAGESZ);
-  assert(vma0->sbrk == PAGING64_PAGESZ);
-  assert(vma0->vm_freerg_list != NULL);
-  assert(vma0->vm_freerg_list->rg_start == 0);
-  assert(vma0->vm_freerg_list->rg_end == PAGING64_PAGESZ);
+  assert(vma0->vm_freerg_list == freelist_before);
 
-  /* Ask for another 100 bytes: a brand-new page, [4096, 8192) */
+  /* Another 100 bytes still fits in the mapped page: no new mapping */
   assert(inc_vma_limit(&proc, 0, 100) == 0);
-  assert(vma0->vm_end == 2 * PAGING64_PAGESZ);
-  assert(vma0->sbrk == 2 * PAGING64_PAGESZ);
+  assert(vma0->sbrk == 200);
+  assert(vma0->vm_end == PAGING64_PAGESZ);
+  assert(mm64_translate(&mm, 0, 1, &paddr) == 0);
+  assert(mm64_translate(&mm, PAGING64_PAGESZ, 1, &paddr) == MM64_ERR_UNMAPPED);
 
-  /* Both pages must now be mapped and translatable */
+  /* 5000 bytes crosses the page boundary: sbrk=5200, needs exactly one more
+   * page (the remainder of page 0 is reused), vm_end=8192 */
+  assert(inc_vma_limit(&proc, 0, 5000) == 0);
+  assert(vma0->sbrk == 5200);
+  assert(vma0->vm_end == 2 * PAGING64_PAGESZ);
   assert(mm64_translate(&mm, 0, 1, &paddr) == 0);
   assert(mm64_translate(&mm, PAGING64_PAGESZ, 1, &paddr) == 0);
-  /* The page right after is still unmapped */
   assert(mm64_translate(&mm, 2 * PAGING64_PAGESZ, 1, &paddr) == MM64_ERR_UNMAPPED);
 
-  /* Defensive rejects */
+  /* Defensive rejects: sbrk/vm_end must stay unchanged */
   assert(inc_vma_limit(NULL, 0, 100) == -1);
   assert(inc_vma_limit(&proc, 99 /* no such vma */, 100) == -1);
+  assert(inc_vma_limit(&proc, 0, 0) == -1);
+  assert(vma0->sbrk == 5200 && vma0->vm_end == 2 * PAGING64_PAGESZ);
+
+  /* Out of RAM: 8 frames total, 2 used, asking for 7 more pages must fail
+   * cleanly without moving sbrk/vm_end */
+  assert(inc_vma_limit(&proc, 0, 7 * PAGING64_PAGESZ) == -1);
+  assert(vma0->sbrk == 5200 && vma0->vm_end == 2 * PAGING64_PAGESZ);
 
   teardown_fixture(&mm, &mram);
   printf("test_inc_vma_limit: OK\n");

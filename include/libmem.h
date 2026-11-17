@@ -17,8 +17,8 @@
 #define SYSMEM_IO_WRITE 5
 
 extern struct vm_area_struct *get_vma_by_num(struct mm_struct *mm, int vmaid);
-int pg_getval(struct mm_struct *mm, int addr, BYTE *data, struct pcb_t *caller);
-int pg_setval(struct mm_struct *mm, int addr, BYTE value, struct pcb_t *caller);
+int pg_getval(struct mm_struct *mm, addr_t addr, BYTE *data, struct pcb_t *caller);
+int pg_setval(struct mm_struct *mm, addr_t addr, BYTE value, struct pcb_t *caller);
 int liballoc(struct pcb_t *, addr_t, uint32_t);
 int libfree(struct pcb_t *, uint32_t);
 int libread(struct pcb_t*, uint32_t, addr_t, uint32_t*);

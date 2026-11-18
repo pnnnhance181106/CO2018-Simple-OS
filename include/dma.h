@@ -14,6 +14,7 @@
 
 #include <stdint.h>
 #include <pthread.h>
+#include <stddef.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -21,6 +22,13 @@ extern "C" {
 /* Forward declaration */
 struct pcb_t;
 /* DMA request information */
+
+/* One physically contiguous part of a DMA transfer */
+struct dma_segment_t {
+    uint64_t source;
+    uint64_t destination;
+    uint64_t length;
+};
 // excute Asynchorous
 struct dma_request_t {
     struct pcb_t *caller;
@@ -28,6 +36,8 @@ struct dma_request_t {
     uint64_t destination;
     uint64_t length;
     struct dma_request_t *next;
+    struct dma_segment_t *segments;
+    size_t segment_count;
 };
 struct dma_queue_t{
     struct dma_request_t *head;
@@ -153,6 +163,11 @@ int dma_submit(
     uint64_t source,
     uint64_t destination,
     uint64_t length
+);
+int dma_submit_segments(
+    struct pcb_t *caller,
+    const struct dma_segment_t *segments,
+    size_t count
 );
 #ifdef __cplusplus
 }

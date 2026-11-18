@@ -32,32 +32,144 @@ static int time_slot;
 static int num_cpus;
 static int done = 0;
 static struct krnl_t os;
+static pthread_mutex_t lifecycle_lock =
+    PTHREAD_MUTEX_INITIALIZER;
+
+static int live_processes = 0;
+
+static int os_can_stop_cpu(void)
+{
+    int can_stop;
+
+    pthread_mutex_lock(&lifecycle_lock);
+
+    can_stop = (done && live_processes == 0);
+
+    pthread_mutex_unlock(&lifecycle_lock);
+
+    return can_stop;
+}
 static struct dma_queue_t dma_queue;
+/* Protect DMA states shared by CPU and DMA Worker */
+static pthread_mutex_t dma_state_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Notify the OS when an asynchronous DMA request finishes */
+
+static void dma_request_completed(
+    struct pcb_t *caller,
+    int result)
+{
+    if (caller == NULL)
+        return;
+
+    int need_enqueue = 0;
+
+    pthread_mutex_lock(&dma_state_lock);
+
+    if (caller->dma_state == DMA_PROC_SUBMITTED)
+    {
+        /* DMA finished before CPU entered WAITING */
+        caller->dma_result = result;
+        caller->dma_state = DMA_PROC_COMPLETED;
+    }
+    else if (caller->dma_state == DMA_PROC_WAITING)
+    {
+        /* CPU already yielded: wake process */
+        caller->dma_result = result;
+        caller->dma_state = DMA_PROC_COMPLETED;
+        need_enqueue = 1;
+    }
+
+    pthread_mutex_unlock(&dma_state_lock);
+
+    /* Do not hold dma_state_lock while calling Scheduler */
+    if (need_enqueue)
+    {
+        add_proc(caller);
+    }
+}
+
+int dma_submit_segments(
+    struct pcb_t *caller,
+    const struct dma_segment_t *segments,
+    size_t count)
+{
+    if (caller == NULL || segments == NULL ||
+        count == 0 ||
+        count > SIZE_MAX / sizeof(*segments))
+        return -1;
+
+    struct dma_request_t *req = calloc(1, sizeof(*req));
+    if (req == NULL)
+        return -1;
+
+    req->segments = malloc(count * sizeof(*segments));
+    if (req->segments == NULL) {
+        free(req);
+        return -1;
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        if (segments[i].length == 0) {
+            free(req->segments);
+            free(req);
+            return -1;
+        }
+    }
+
+    memcpy(req->segments, segments,
+           count * sizeof(*segments));
+
+    req->caller = caller;
+    req->segment_count = count;
+
+    /* Keep legacy fields for compatibility */
+    req->source = segments[0].source;
+    req->destination = segments[0].destination;
+    req->length = segments[0].length;
+
+    pthread_mutex_lock(&dma_state_lock);
+
+    if (caller->dma_state != DMA_PROC_IDLE) {
+        pthread_mutex_unlock(&dma_state_lock);
+        free(req->segments);
+        free(req);
+        return -1;
+    }
+
+    caller->dma_state = DMA_PROC_SUBMITTED;
+    caller->dma_result = 0;
+
+    /* Keep state protected while submitting */
+    int ret = dma_enqueue(&dma_queue, req);
+
+    if (ret != 0)
+        caller->dma_state = DMA_PROC_IDLE;
+
+    pthread_mutex_unlock(&dma_state_lock);
+
+    if (ret != 0) {
+        free(req->segments);
+        free(req);
+        return -1;
+    }
+
+    return 0;
+}
+
+/* Compatibility wrapper for a single physical segment */
 int dma_submit(
     struct pcb_t *caller,
     uint64_t source,
     uint64_t destination,
     uint64_t length)
 {
-    if (caller == NULL || length == 0) {
-        return -1;
-    }
+    struct dma_segment_t segment = {
+        .source = source,
+        .destination = destination,
+        .length = length
+    };
 
-    struct dma_request_t *req = malloc(sizeof(*req));
-
-    if (req == NULL) {
-        return -1;
-    }
-
-    req->caller = caller;
-    req->source = source;
-    req->destination = destination;
-    req->length = length;
-    req->next = NULL;
-
-    dma_enqueue(&dma_queue, req);
-
-    return 0;
+    return dma_submit_segments(caller, &segment, 1);
 }
 #ifdef MM_PAGING
 static unsigned long memramsz;
@@ -97,18 +209,18 @@ static void * cpu_routine(void * args) {
 	while (1) {
 		/* Check the status of current process */
 		if (proc == NULL) {
-			/* No process is running, the we load new process from
-		 	* ready queue */
-			proc = get_proc();
-			if (proc == NULL) {
-                           next_slot(timer_id);
-                           continue; /* First load failed. skip dummy load */
-                        }
-		}else if (proc->pc == proc->code->size) {
+             proc = get_proc();
+}         else if (proc->pc == proc->code->size) {
 			/* The porcess has finish it job */
 			printf("\tCPU %d: Processed %2d has finished\n",
 				id ,proc->pid);
-			free(proc);
+			pthread_mutex_lock(&lifecycle_lock);
+
+             live_processes--;
+
+             pthread_mutex_unlock(&lifecycle_lock);
+
+             free(proc);
 			proc = get_proc();
 			time_left = 0;
 		}else if (time_left == 0) {
@@ -120,69 +232,260 @@ static void * cpu_routine(void * args) {
 		}
 		
 		/* Recheck process status after loading new process */
-		if (proc == NULL && done) {
-			/* No process to run, exit */
-			printf("\tCPU %d stopped\n", id);
-			break;
-		}else if (proc == NULL) {
-			/* There may be new processes to run in
-			 * next time slots, just skip current slot */
-			next_slot(timer_id);
-			continue;
-		}else if (time_left == 0) {
+		if (proc == NULL) {
+         if (os_can_stop_cpu()) {
+        printf("\tCPU %d stopped\n", id);
+        break;
+    }
+
+           next_slot(timer_id);
+            continue;
+}        else if (time_left == 0) {
 			printf("\tCPU %d: Dispatched process %2d\n",
 				id, proc->pid);
 			time_left = time_slot;
 		}
 		
 		/* Run current process */
-		run(proc);
-		time_left--;
-		next_slot(timer_id);
+        /* Consume completion status when a process resumes */
+    int dma_resume_failed = 0;
+
+    pthread_mutex_lock(&dma_state_lock);
+
+    if (proc->dma_state == DMA_PROC_COMPLETED)
+{
+    dma_resume_failed = (proc->dma_result != 0);
+    proc->dma_state = DMA_PROC_IDLE;
+}
+
+    pthread_mutex_unlock(&dma_state_lock);
+
+    if (dma_resume_failed)
+{
+    fprintf(stderr, "CPU %d: DMA failed for process %u\n",
+            id, proc->pid);
+
+    proc->pc = proc->code->size;
+    next_slot(timer_id);
+    continue;
+}
+        run(proc);
+
+/* Check if the process submitted an asynchronous DMA request */
+    int dma_wait = 0;
+    int dma_failed = 0;
+
+    pthread_mutex_lock(&dma_state_lock);
+
+    if (proc->dma_state == DMA_PROC_SUBMITTED)
+{
+    /* DMA is still running: yield the CPU */
+    proc->dma_state = DMA_PROC_WAITING;
+    dma_wait = 1;
+}
+   else if (proc->dma_state == DMA_PROC_COMPLETED)
+{
+    /* DMA finished before the CPU could yield */
+    dma_failed = (proc->dma_result != 0);
+    proc->dma_state = DMA_PROC_IDLE;
+}
+
+   pthread_mutex_unlock(&dma_state_lock);
+
+    if (dma_failed)
+{
+    fprintf(stderr, "CPU %d: DMA failed for process %u\n",
+            id, proc->pid);
+    proc->pc = proc->code->size;
+}
+
+    if (dma_wait)
+{
+    /* Worker will return this process to the ready queue */
+    proc = NULL;
+    time_left = 0;
+}
+   else
+{
+    time_left--;
+}
+
+   next_slot(timer_id);
+		
+		
 	}
 	detach_event(timer_id);
 	pthread_exit(NULL);
 }
 
 
-static void * co_processor(void *arg) {
-    (void)arg;
-    /* TODO: Initialize the internal Verilator RTL simulation.
-	 *       This is necessary to ensure that the RTL simulation is ready for DPI calls.
-      */
-    if (rtl_dma_init_simulation() != 0) {
-        printf("Cannot initialize RTL simulation\n");
-        return (void*)1;
-    }
-	while (1) {
-    struct dma_request_t *req = dma_wait_dequeue(&dma_queue);
-
-    if (req == NULL) {
-        break;
+/* Execute and verify one physical DMA segment */
+static int dma_execute_segment(
+    uint64_t source,
+    uint64_t destination,
+    uint64_t length)
+{
+    if (os.mram == NULL ||
+        os.mram->storage == NULL ||
+        os.mram->maxsz <= 0 ||
+        length == 0)
+    {
+        return -1;
     }
 
+    uint8_t *ram = (uint8_t *)os.mram->storage;
+    uint64_t ram_size = (uint64_t)os.mram->maxsz;
+
+    /* Check physical RAM boundaries */
+    if (source >= ram_size ||
+        destination >= ram_size ||
+        length > ram_size - source ||
+        length > ram_size - destination ||
+        length > SIZE_MAX)
+    {
+        fprintf(stderr,
+                "[DMA] Invalid physical memory range\n");
+        return -1;
+    }
+
+    size_t len = (size_t)length;
+
+    /* Save source data before DMA starts */
+    uint8_t *expected = malloc(len);
+
+    if (expected == NULL)
+        return -1;
+
+    memcpy(expected, ram + source, len);
+
+    /* Actual hardware DMA execution */
     int result = dpi_rtl_dma_copy(
-    req->source,
-    req->destination,
-    req->length
-);
+        source,
+        destination,
+        length
+    );
 
-if (result == 0) {
-    printf("DMA request completed\n");
-} else {
-    printf("DMA request failed\n");
+    if (result != 0)
+    {
+        fprintf(stderr,
+                "[DMA] RTL transfer failed\n");
+        free(expected);
+        return -1;
+    }
+
+    /* Verify destination data */
+    if (memcmp(expected, ram + destination, len) != 0)
+    {
+        fprintf(stderr,
+                "[DMA VERIFY] FAIL: Data mismatch\n");
+        free(expected);
+        return -1;
+    }
+
+    printf("[DMA VERIFY] PASS: %zu bytes\n", len);
+printf("[DMA SEGMENT] len=%zu SRC[0]=%02X DST[0]=%02X\n",
+       len,
+       (unsigned)expected[0],
+       (unsigned)ram[destination]);
+    /* Print sample values for the 4-byte testcase */
+    if (len == 4)
+    {
+        printf("[DMA DATA] SRC: %02X %02X %02X %02X\n",
+               expected[0], expected[1],
+               expected[2], expected[3]);
+
+        printf("[DMA DATA] DST: %02X %02X %02X %02X\n",
+               ram[destination],
+               ram[destination + 1],
+               ram[destination + 2],
+               ram[destination + 3]);
+    }
+
+    free(expected);
+    return 0;
 }
 
-    free(req);
-}
-	
-	/* TODO: This asynchronous implementation of DMA
-     *        DMA completion callback is not yet implemented in this testbench
+
+static void *co_processor(void *arg)
+{
+    (void)arg;
+
+    /* TODO: Initialize the internal Verilator RTL simulation.
+     * This is necessary to ensure that the RTL simulation
+     * is ready for DPI calls.
      */
-    // Install callback handler
-    //dma_done_callback();  // Call the callback to signal DMA completion
+    if (rtl_dma_init_simulation() != 0)
+    {
+        fprintf(stderr,
+                "[DMA] Cannot initialize RTL simulation\n");
+        return (void *)1;
+    }
+
+    while (1)
+    {
+        /* Wait for the next logical DMA request */
+        struct dma_request_t *req =
+            dma_wait_dequeue(&dma_queue);
+
+        if (req == NULL)
+            break;
+
+        int result = 0;
+
+        if (req->segments == NULL ||
+            req->segment_count == 0)
+        {
+            result = -1;
+        }
+        else
+        {
+            /* Execute all physical segments */
+            for (size_t i = 0;
+                 i < req->segment_count;
+                 i++)
+            {
+                const struct dma_segment_t *seg =
+                    &req->segments[i];
+
+                result = dma_execute_segment(
+                    seg->source,
+                    seg->destination,
+                    seg->length
+                );
+
+                if (result != 0)
+                {
+                    fprintf(stderr,
+                            "[DMA] Segment %zu/%zu failed\n",
+                            i + 1,
+                            req->segment_count);
+                    break;
+                }
+            }
+        }
+
+        if (result == 0)
+        {
+            printf("DMA request completed\n");
+        }
+        else
+        {
+            printf("DMA request failed\n");
+        }
+
+        /* TODO: DMA completion callback integration.
+         * Notify Scheduler only after all segments finish.
+         */
+        dma_request_completed(req->caller, result);
+
+        /* Release dynamically allocated request data */
+        free(req->segments);
+        free(req);
+    }
+
     return NULL;
 }
+
 
 static void * ld_routine(void * args) {
 #ifdef MM_PAGING
@@ -214,6 +517,9 @@ static void * ld_routine(void * args) {
 	while (i < num_processes) {
 		struct pcb_t * proc = load(ld_processes.path[i]);
 		proc->krnl = &os;
+		/* Initialize DMA state for the loaded process */
+    proc->dma_state = DMA_PROC_IDLE;
+    proc->dma_result = 0;
 
 #ifdef MLQ_SCHED
 	proc->prio = ld_processes.prio[i];
@@ -227,14 +533,19 @@ static void * ld_routine(void * args) {
 #endif
 		printf("\tLoaded a process at %s, PID: %d PRIO: %ld\n",
 			ld_processes.path[i], proc->pid, ld_processes.prio[i]);
-		add_proc(proc);
+		    pthread_mutex_lock(&lifecycle_lock);
+            live_processes++;
+            pthread_mutex_unlock(&lifecycle_lock);
+            add_proc(proc);
 		free(ld_processes.path[i]);
 		i++;
 		next_slot(timer_id);
 	}
 	free(ld_processes.path);
 	free(ld_processes.start_time);
-	done = 1;
+	pthread_mutex_lock(&lifecycle_lock);
+    done = 1;
+    pthread_mutex_unlock(&lifecycle_lock);
 	detach_event(timer_id);
 	pthread_exit(NULL);
 }

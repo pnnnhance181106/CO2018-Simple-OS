@@ -604,7 +604,42 @@ fail:
 int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t offset, uint32_t size)
 {
   /* TODO: provide DMA mempy */
+  /* Validate DMA request */
+  if (caller == NULL ||
+      caller->mm == NULL ||
+      caller->krnl == NULL ||
+      caller->krnl->mm == NULL ||
+      src >= PAGING_MAX_SYMTBL_SZ ||
+      dst >= PAGING_MAX_SYMTBL_SZ ||
+      size == 0)
+  {
+    return -1;
+  }
+    /* Get source region from user memory */
+  struct vm_rg_struct *src_rg =
+      &caller->mm->symrgtbl[src];
 
+  /* Get destination region from kernel memory */
+  struct vm_rg_struct *dst_rg =
+      &caller->krnl->mm->symrgtbl[dst];
+
+  /* Validate allocated memory regions */
+  if (src_rg->rg_start >= src_rg->rg_end ||
+      dst_rg->rg_start >= dst_rg->rg_end)
+  {
+    return -1;
+  }
+
+  /* Check DMA copy bounds */
+  addr_t src_len = src_rg->rg_end - src_rg->rg_start;
+  addr_t dst_len = dst_rg->rg_end - dst_rg->rg_start;
+
+  if (offset > src_len || offset > dst_len ||
+      size > src_len - offset ||
+      size > dst_len - offset)
+  {
+    return -1;
+  }
   //struct krnl_t *krnl = caller->krnl;
 
   /*
@@ -614,10 +649,93 @@ int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t
   //do_dma(caller, (uint64_t) src, (uint64_t) dst, (uint64_t) size);
   //krnl->...
   //krnl->...
+  /* Calculate source and destination virtual addresses */
+ /* Build physical DMA segments across page boundaries */
+uint64_t src_va = (uint64_t)src_rg->rg_start + offset;
+uint64_t dst_va = (uint64_t)dst_rg->rg_start + offset;
+uint64_t remaining = size;
+uint64_t page_size = PAGING64_PAGESZ;
 
-  return 0;
+struct dma_segment_t *segments = NULL;
+size_t count = 0;
+size_t capacity = 0;
+
+while (remaining > 0)
+{
+    uint64_t src_pa = 0;
+    uint64_t dst_pa = 0;
+
+    if (mm64_translate(caller->mm, src_va,
+                       1, &src_pa) != 0)
+        goto dma_fail;
+
+    if (mm64_translate(caller->krnl->mm, dst_va,
+                       0, &dst_pa) != 0)
+        goto dma_fail;
+
+    uint64_t src_available =
+        page_size - (src_pa % page_size);
+
+    uint64_t dst_available =
+        page_size - (dst_pa % page_size);
+
+    uint64_t chunk = remaining;
+
+    if (chunk > src_available)
+        chunk = src_available;
+
+    if (chunk > dst_available)
+        chunk = dst_available;
+
+    /*
+     * Conservative restriction until unaligned RTL
+     * transfers are verified.
+     */
+    if ((src_pa % 4) != 0 ||
+        (dst_pa % 4) != 0 ||
+        (chunk % 4) != 0)
+        goto dma_fail;
+
+    if (count == capacity)
+    {
+        size_t new_capacity =
+            capacity == 0 ? 4 : capacity * 2;
+
+        if (new_capacity <= capacity ||
+            new_capacity > SIZE_MAX / sizeof(*segments))
+            goto dma_fail;
+
+        struct dma_segment_t *new_segments =
+            realloc(segments,
+                    new_capacity * sizeof(*segments));
+
+        if (new_segments == NULL)
+            goto dma_fail;
+
+        segments = new_segments;
+        capacity = new_capacity;
+    }
+
+    segments[count].source = src_pa;
+    segments[count].destination = dst_pa;
+    segments[count].length = chunk;
+    count++;
+
+    src_va += chunk;
+    dst_va += chunk;
+    remaining -= chunk;
 }
 
+/* Submit all segments as one logical DMA request */
+int result = dma_submit_segments(caller, segments, count);
+
+free(segments);
+return result;
+
+dma_fail:
+free(segments);
+return -1;
+}
 
 int libkmem_copy_from_user(struct pcb_t *caller, uint32_t source, uint32_t destination, uint32_t offset, uint32_t size)
 {

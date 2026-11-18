@@ -99,7 +99,13 @@ struct page_table_t
 	} table[1 << FIRST_LV_LEN];
 	int size; // Number of row in the first layer
 };
-
+/* DMA execution states */
+enum dma_proc_state_t {
+    DMA_PROC_IDLE = 0,
+    DMA_PROC_SUBMITTED,
+    DMA_PROC_WAITING,
+    DMA_PROC_COMPLETED
+};
 /* PCB, describe information about a process */
 struct pcb_t
 {
@@ -108,7 +114,10 @@ struct pcb_t
 	char path[100];
 	struct code_seg_t *code; // Code segment
 	addr_t regs[10];	 // Registers, store address of allocated regions
-	uint32_t pc;		 // Program pointer, point to the next instruction
+	uint32_t pc;	// Program pointer, point to the next instruction
+	enum dma_proc_state_t dma_state;
+    int dma_result;
+		 
 #ifdef MLQ_SCHED
 	// Priority on execution (if supported), on-fly aka. changeable
 	// and this vale overwrites the default priority when it existed

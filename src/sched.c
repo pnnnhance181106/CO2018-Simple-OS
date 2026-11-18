@@ -60,9 +60,20 @@ void init_scheduler(void) {
 struct pcb_t *get_mlq_proc(void)
 {
         struct pcb_t *proc = NULL;
+		int prio;
 
         pthread_mutex_lock(&queue_lock);
 		
+		for (prio = 0; prio < MAX_PRIO; prio++) {
+        	if (!empty(&mlq_ready_queue[prio]))
+            	break;
+    	}
+
+	    if (prio == MAX_PRIO) {
+    	    pthread_mutex_unlock(&queue_lock);
+        	return NULL;
+    	}
+
         for (int checked = 0; checked < 2 * MAX_PRIO; checked++) {
                 if (!empty(&mlq_ready_queue[curr_prio]) &&
                     slot[curr_prio] > 0) {

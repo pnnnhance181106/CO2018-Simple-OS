@@ -665,9 +665,11 @@ addr_t vmap_page_range(struct pcb_t *caller,           // process call
     if (pte_set_fpn(mm, pgn + pgit, fpit->fpn, caller) != 0)
       break;
 
-    /* Tracking for later page replacement activities (if needed)
-     * Enqueue new usage page */
-    enlist_pgn_node(&mm->fifo_pgn, pgn + pgit);
+    if (enlist_pgn_node(&mm->fifo_pgn, pgn + pgit) != 0)
+    {
+      pte_set_entry(mm, pgn + pgit, 0, caller);
+      break;
+    }
   }
 
   if (ret_rg != NULL)
@@ -710,8 +712,8 @@ addr_t alloc_pages_range(struct pcb_t *caller, int req_pgnum, struct framephy_st
     return (addr_t)MM64_ERR_INVAL;
   *frm_lst = NULL;
 
-  if (caller == NULL || caller->krnl == NULL || caller->krnl->mram == NULL ||
-      req_pgnum < 0)
+  if (caller == NULL || caller->mm == NULL || caller->krnl == NULL ||
+      caller->krnl->mram == NULL || req_pgnum < 0)
     return (addr_t)MM64_ERR_INVAL;
   mram = caller->krnl->mram;
 
@@ -720,8 +722,14 @@ addr_t alloc_pages_range(struct pcb_t *caller, int req_pgnum, struct framephy_st
     struct framephy_struct *node;
     addr_t fpn;
 
-    if (MEMPHY_get_freefp(mram, &fpn) != 0)
-      goto nomem;
+    if (MEMPHY_get_freefp_range_owned(mram, 1, PAGING64_PTE_FPN_MAX,
+                                     &fpn, caller->mm) != 0)
+    {
+      if (paging64_swap_out_one(caller) != 0 ||
+          MEMPHY_get_freefp_range_owned(mram, 1, PAGING64_PTE_FPN_MAX,
+                                        &fpn, caller->mm) != 0)
+        goto nomem;
+    }
 
     node = (fpn > PAGING64_PTE_FPN_MAX) ? NULL : malloc(sizeof(struct framephy_struct));
     if (node == NULL)
@@ -759,39 +767,114 @@ nomem:
  */
 addr_t vm_map_ram(struct pcb_t *caller, addr_t astart, addr_t aend, addr_t mapstart, int incpgnum, struct vm_rg_struct *ret_rg)
 {
-  struct framephy_struct *frm_lst = NULL;
-  struct framephy_struct *fpit;
-  addr_t mapped;
+  addr_t pgn_start;
+  unsigned char *created;
   int pgit;
 
   (void)astart;
   (void)aend;
 
-  /*@bksysnet: author provides a feasible solution of getting frames
-   *FATAL logic in here, wrong behaviour if we have not enough page
-   *i.e. we request 1000 frames meanwhile our RAM has size of 3 frames
-   *Don't try to perform that case in this simple work, it will result
-   *in endless procedure of swap-off to get frame and we have not provide
-   *duplicate control mechanism, keep it simple
-   */
-  if ((int)alloc_pages_range(caller, incpgnum, &frm_lst) != 0)
+  if (caller == NULL || caller->mm == NULL || caller->krnl == NULL ||
+      caller->krnl->mram == NULL || incpgnum < 0 ||
+      (mapstart & PAGING64_ADDR_OFFST_MASK))
+    return (addr_t)-1;
+  if (ret_rg != NULL)
+  {
+    ret_rg->vmaid = 0;
+    ret_rg->rg_start = mapstart;
+    ret_rg->rg_end = mapstart;
+    ret_rg->rg_next = NULL;
+  }
+  if (incpgnum == 0)
+    return 0;
+
+  if ((addr_t)incpgnum >
+      ((addr_t)-1 - mapstart) / PAGING64_PAGESZ)
     return (addr_t)-1;
 
-  /* it leaves the case of memory is enough but half in ram, half in swap
-   * do the swaping all to swapper to get the all in ram */
-  mapped = vmap_page_range(caller, mapstart, incpgnum, frm_lst, ret_rg);
+  created = (unsigned char *)calloc((size_t)incpgnum, sizeof(*created));
+  if (created == NULL)
+    return (addr_t)-1;
 
-  /* The mapped frames now belong to the page table; give back the others */
-  fpit = frm_lst;
-  for (pgit = 0; pgit < (int)mapped && fpit != NULL; pgit++)
+  pgn_start = PAGING64_PGN(mapstart);
+  for (pgit = 0; pgit < incpgnum; pgit++)
   {
-    struct framephy_struct *next = fpit->fp_next;
-    free(fpit);
-    fpit = next;
-  }
-  release_frames(caller->krnl->mram, fpit);
+    addr_t va = mapstart + (addr_t)pgit * PAGING64_PAGESZ;
+    addr_t pgn = pgn_start + (addr_t)pgit;
+    struct framephy_struct *one_frame = NULL;
+    uint64_t old_pte = pte_get_entry(caller->mm, pgn, caller);
 
-  return (mapped == (addr_t)incpgnum) ? 0 : (addr_t)-1;
+    if (old_pte != 0)
+      goto rollback;
+    if (alloc_pages_range(caller, 1, &one_frame) != 0)
+      goto rollback;
+    if (vmap_page_range(caller, va, 1, one_frame, NULL) != 1)
+    {
+      release_frames(caller->krnl->mram, one_frame);
+      goto rollback;
+    }
+
+    free(one_frame);
+    created[pgit] = 1;
+  }
+
+  free(created);
+  if (ret_rg != NULL)
+    ret_rg->rg_end = mapstart + (addr_t)incpgnum * PAGING64_PAGESZ;
+  return 0;
+
+rollback:
+  for (pgit = 0; pgit < incpgnum; pgit++)
+  {
+    addr_t pgn;
+    uint64_t pte;
+    if (!created[pgit])
+      continue;
+
+    pgn = PAGING64_PGN(mapstart) + (addr_t)pgit;
+    pte = pte_get_entry(caller->mm, pgn, caller);
+    if (PTE64_IS_PRESENT(pte))
+    {
+      addr_t fpn = PTE64_GETVAL(pte, PAGING64_PTE_FPN_MASK,
+                                PAGING_PTE_FPN_LOBIT);
+      if (MEMPHY_put_freefp(caller->krnl->mram, fpn) != 0)
+        fprintf(stderr, "[ERROR] vm_map_ram: failed to return RAM frame\n");
+    }
+    else if (PTE64_IS_SWAPPED(pte))
+    {
+      uint32_t swpid = (uint32_t)PTE64_GETVAL(
+          pte, PAGING64_PTE_SWPTYP_MASK, PAGING_PTE_SWPTYP_LOBIT);
+      addr_t swpoff = PTE64_GETVAL(pte, PAGING64_PTE_SWPOFF_MASK,
+                                   PAGING_PTE_SWPOFF_LOBIT);
+      struct memphy_struct *mswp = NULL;
+      if (caller->krnl->mswp != NULL && swpid < PAGING_MAX_MMSWP)
+        mswp = caller->krnl->mswp[swpid];
+      else if (swpid == caller->krnl->active_mswp_id)
+        mswp = caller->krnl->active_mswp;
+      if (mswp == NULL || MEMPHY_put_freefp(mswp, swpoff) != 0)
+        fprintf(stderr, "[ERROR] vm_map_ram: failed to return swap frame\n");
+    }
+    if (pte_set_entry(caller->mm, pgn, 0, caller) != 0)
+      fprintf(stderr, "[ERROR] vm_map_ram: failed to clear rolled-back PTE\n");
+
+    {
+      struct pgn_t **link = &caller->mm->fifo_pgn;
+      while (*link != NULL)
+      {
+        if ((*link)->pgn == pgn)
+        {
+          struct pgn_t *removed = *link;
+          *link = removed->pg_next;
+          free(removed);
+        }
+        else
+          link = &(*link)->pg_next;
+      }
+    }
+  }
+
+  free(created);
+  return (addr_t)-1;
 }
 
 /* Swap copy content page from source frame to destination frame

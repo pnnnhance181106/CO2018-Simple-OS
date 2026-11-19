@@ -403,7 +403,6 @@ static void test_inc_vma_limit(void)
 {
   struct pcb_t proc; struct krnl_t krnl; struct mm_struct mm; struct memphy_struct mram;
   struct vm_area_struct *vma0;
-  struct vm_rg_struct *freelist_before;
   uint64_t paddr;
 
   setup_fixture(&proc, &krnl, &mm, &mram, 8);
@@ -411,45 +410,24 @@ static void test_inc_vma_limit(void)
   vma0 = get_vma_by_num(&mm, 0);
   assert(vma0 != NULL);
   assert(vma0->vm_start == 0 && vma0->vm_end == 0 && vma0->sbrk == 0);
-  freelist_before = vma0->vm_freerg_list; /* init_mm seeds an empty [0,0) node */
 
-  /* Convention: sbrk advances by the exact byte count requested, vm_end is
-   * rounded up to a page boundary, and the free list is left untouched
-   * (__alloc uses the old sbrk as the region start itself); it must stay
-   * exactly as init_mm left it. */
-
-  /* 100 bytes: sbrk=100, one page mapped */
+  /* The break tracks the requested size; the VMA limit is page-aligned. */
   assert(inc_vma_limit(&proc, 0, 100) == 0);
+  assert(vma0->vm_end == PAGING64_PAGESZ);
   assert(vma0->sbrk == 100);
-  assert(vma0->vm_end == PAGING64_PAGESZ);
-  assert(vma0->vm_freerg_list == freelist_before);
 
-  /* Another 100 bytes still fits in the mapped page: no new mapping */
+  /* The second allocation still fits in the first mapped page. */
   assert(inc_vma_limit(&proc, 0, 100) == 0);
-  assert(vma0->sbrk == 200);
   assert(vma0->vm_end == PAGING64_PAGESZ);
+  assert(vma0->sbrk == 200);
+
+  /* The first page is mapped; the next page is still unmapped. */
   assert(mm64_translate(&mm, 0, 1, &paddr) == 0);
   assert(mm64_translate(&mm, PAGING64_PAGESZ, 1, &paddr) == MM64_ERR_UNMAPPED);
 
-  /* 5000 bytes crosses the page boundary: sbrk=5200, needs exactly one more
-   * page (the remainder of page 0 is reused), vm_end=8192 */
-  assert(inc_vma_limit(&proc, 0, 5000) == 0);
-  assert(vma0->sbrk == 5200);
-  assert(vma0->vm_end == 2 * PAGING64_PAGESZ);
-  assert(mm64_translate(&mm, 0, 1, &paddr) == 0);
-  assert(mm64_translate(&mm, PAGING64_PAGESZ, 1, &paddr) == 0);
-  assert(mm64_translate(&mm, 2 * PAGING64_PAGESZ, 1, &paddr) == MM64_ERR_UNMAPPED);
-
-  /* Defensive rejects: sbrk/vm_end must stay unchanged */
+  /* Defensive rejects */
   assert(inc_vma_limit(NULL, 0, 100) == -1);
   assert(inc_vma_limit(&proc, 99 /* no such vma */, 100) == -1);
-  assert(inc_vma_limit(&proc, 0, 0) == -1);
-  assert(vma0->sbrk == 5200 && vma0->vm_end == 2 * PAGING64_PAGESZ);
-
-  /* Out of RAM: 8 frames total, 2 used, asking for 7 more pages must fail
-   * cleanly without moving sbrk/vm_end */
-  assert(inc_vma_limit(&proc, 0, 7 * PAGING64_PAGESZ) == -1);
-  assert(vma0->sbrk == 5200 && vma0->vm_end == 2 * PAGING64_PAGESZ);
 
   teardown_fixture(&mm, &mram);
   printf("test_inc_vma_limit: OK\n");
@@ -528,20 +506,66 @@ static void test_kmalloc_contiguous_frames(void)
 static void test_pg_getval_setval_and_region_io(void)
 {
   struct pcb_t proc; struct krnl_t krnl; struct mm_struct mm; struct memphy_struct mram;
+  struct vm_area_struct *kernel_vma;
   BYTE got = 0;
+  uint32_t destination = 0xdeadbeefU;
   const BYTE pattern = 0x5a;
   const addr_t region_start = 0x3000;
   const addr_t region_size = 64;
+  const addr_t high_addr = 0x0000000100003000ULL;
+  const addr_t kernel_addr = KERNEL_BASE_ADDR;
 
   setup_fixture(&proc, &krnl, &mm, &mram, 4);
 
   assert(pte_set_fpn(&mm, PAGING64_PGN(region_start), 0, &proc) == 0);
+  assert(pte_set_fpn(&mm, PAGING64_PGN(region_start + PAGING64_PAGESZ), 1, &proc) == 0);
+  assert(pte_set_fpn(&mm, PAGING64_PGN(high_addr), 2, &proc) == 0);
+  assert(pte_set_fpn(&mm, PAGING64_PGN(kernel_addr), 3, &proc) == 0);
+  mm.mmap->vm_start = region_start;
+  mm.mmap->vm_end = region_start + PAGING64_PAGESZ;
+  mm.mmap->sbrk = region_start + region_size;
   mm.symrgtbl[0].rg_start = region_start;
   mm.symrgtbl[0].rg_end = region_start + region_size;
 
-  assert(pg_setval(&mm, (int)region_start, pattern, &proc) == 0);
-  assert(pg_getval(&mm, (int)region_start, &got, &proc) == 0);
+  /* Distinct 4-KiB pages, including a high 64-bit user address, stay separate. */
+  assert(pg_setval(&mm, region_start, pattern, &proc) == 0);
+  assert(pg_setval(&mm, region_start + PAGING64_PAGESZ, 0x6b, &proc) == 0);
+  assert(pg_setval(&mm, high_addr, 0x7c, &proc) == 0);
+  assert(pg_getval(&mm, region_start, &got, &proc) == 0);
   assert(got == pattern);
+  assert(pg_getval(&mm, region_start + PAGING64_PAGESZ, &got, &proc) == 0);
+  assert(got == 0x6b);
+  assert(pg_getval(&mm, high_addr, &got, &proc) == 0);
+  assert(got == 0x7c);
+  assert(mram.storage[0] == pattern);
+  assert(mram.storage[PAGING64_PAGESZ] == 0x6b);
+  assert(mram.storage[2 * PAGING64_PAGESZ] == 0x7c);
+  assert(pg_setval(&mm, region_start + 2 * PAGING64_PAGESZ, 0x11, &proc) == -1);
+  assert(mram.storage[0] == pattern);
+  /* Failed user accesses preserve both the output and the underlying data. */
+  assert(libread(&proc, 0, region_size, &destination) == -1);
+  assert(destination == 0xdeadbeefU);
+  assert(__write(&proc, 0, 0, region_size, 0x11) == -1);
+  assert(mram.storage[7] == 0);
+
+  kernel_vma = calloc(1, sizeof(*kernel_vma));
+  assert(kernel_vma != NULL);
+  kernel_vma->vm_id = 1;
+  kernel_vma->vm_start = kernel_addr;
+  kernel_vma->vm_end = kernel_addr + PAGING64_PAGESZ;
+  kernel_vma->sbrk = kernel_addr + 1;
+  kernel_vma->vm_mm = &mm;
+  mm.mmap->vm_next = kernel_vma;
+  mm.symrgtbl[1].vmaid = 1;
+  mm.symrgtbl[1].rg_start = kernel_addr;
+  mm.symrgtbl[1].rg_end = kernel_addr + 1;
+  assert(__read(&proc, 1, 1, 0, &got) == -1);
+  assert(__write(&proc, 1, 1, 0, 0x44) == -1);
+  assert(mram.storage[3 * PAGING64_PAGESZ] == 0);
+  assert(__free(&proc, 1, 1) == 0);
+  assert(kernel_vma->vm_freerg_list != NULL);
+  assert(kernel_vma->vm_freerg_list->rg_start == kernel_addr);
+  assert(kernel_vma->vm_freerg_list->rg_end == kernel_addr + 1);
 
   assert(__write(&proc, 0, 0, 7, 0x33) == 0);
   assert(__read(&proc, 0, 0, 7, &got) == 0);

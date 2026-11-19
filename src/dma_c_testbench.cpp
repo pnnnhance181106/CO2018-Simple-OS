@@ -18,7 +18,7 @@
 #ifndef DMA_MAIN
 #define DMA_MAIN 0
 #endif
-
+#include "dma.h"
 #include "sysbus.h"
 #include "dpi_rtl.h"
 #include <cstdio>
@@ -138,8 +138,16 @@ extern "C" int do_dma(struct pcb_t *caller,uint64_t source, uint64_t destination
     int test_errors = 0;
 
     /* Perform DMA copy using DPI with provided caller and parameters */
-    test_errors += dpi_dma_copy(caller, source, destination, length);
-
+    
+    #if DMA_MAIN == 1
+    test_errors += dpi_dma_copy(
+        caller, source, destination, length
+    );
+#else
+    test_errors += dma_submit(
+        caller, source, destination, length
+    );
+#endif
     /*
      * TODO: This asynchronous implementation of DMA
      *        DMA completion callback is not yet implemented in this testbench

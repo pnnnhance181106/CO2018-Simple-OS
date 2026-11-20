@@ -413,20 +413,31 @@ static void test_inc_vma_limit(void)
   assert(vma0->vm_start == 0 && vma0->vm_end == 0 && vma0->sbrk == 0);
   freelist_before = vma0->vm_freerg_list; /* init_mm seeds an empty [0,0) node */
 
-  /* The break tracks the requested size; the VMA limit is page-aligned. */
-  assert(inc_vma_limit(&proc, 0, 100) == 0);
-  assert(vma0->sbrk == 100);
-  assert(vma0->vm_end == PAGING64_PAGESZ);
-  assert(vma0->sbrk == 100);
+  /* Convention: sbrk advances by the exact byte count requested, vm_end is
+   * rounded up to a page boundary, and the free list is left untouched
+   * (__alloc uses the old sbrk as the region start itself). */
 
-  /* The second allocation still fits in the first mapped page. */
+  /* 100 bytes: sbrk=100, one page mapped */
   assert(inc_vma_limit(&proc, 0, 100) == 0);
+  assert(vma0->sbrk == 100);
   assert(vma0->vm_end == PAGING64_PAGESZ);
+  assert(vma0->vm_freerg_list == freelist_before);
+
+  /* Another 100 bytes still fits in the mapped page: no new mapping */
+  assert(inc_vma_limit(&proc, 0, 100) == 0);
   assert(vma0->sbrk == 200);
-
-  /* The first page is mapped; the next page is still unmapped. */
+  assert(vma0->vm_end == PAGING64_PAGESZ);
   assert(mm64_translate(&mm, 0, 1, &paddr) == 0);
   assert(mm64_translate(&mm, PAGING64_PAGESZ, 1, &paddr) == MM64_ERR_UNMAPPED);
+
+  /* 5000 bytes crosses the page boundary: sbrk=5200, needs exactly one more
+   * page (the remainder of page 0 is reused), vm_end=8192 */
+  assert(inc_vma_limit(&proc, 0, 5000) == 0);
+  assert(vma0->sbrk == 5200);
+  assert(vma0->vm_end == 2 * PAGING64_PAGESZ);
+  assert(mm64_translate(&mm, 0, 1, &paddr) == 0);
+  assert(mm64_translate(&mm, PAGING64_PAGESZ, 1, &paddr) == 0);
+  assert(mm64_translate(&mm, 2 * PAGING64_PAGESZ, 1, &paddr) == MM64_ERR_UNMAPPED);
 
   /* Defensive rejects: sbrk/vm_end must stay unchanged */
   assert(inc_vma_limit(NULL, 0, 100) == -1);
@@ -587,6 +598,113 @@ static void test_pg_getval_setval_and_region_io(void)
 
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* 12. mm64_release_frames: give back RAM and swap frames, once        */
+/* ------------------------------------------------------------------ */
+
+/* Number of frames in the free list of @mp (drains it, then refills it) */
+static int count_free_frames(struct memphy_struct *mp)
+{
+  addr_t fpn[64];
+  int n = 0, i;
+
+  while (n < 64 && MEMPHY_get_freefp(mp, &fpn[n]) == 0)
+    n++;
+  for (i = 0; i < n; i++)
+    assert(MEMPHY_put_freefp(mp, fpn[i]) == 0);
+  return n;
+}
+
+static void test_release_frames(void)
+{
+  struct pcb_t proc; struct krnl_t krnl; struct mm_struct mm; struct memphy_struct mram;
+  struct memphy_struct swp;
+  struct mm64_release_stats rs;
+  struct mm64_tbl_stats st;
+  addr_t pte, fpn, sfpn, off;
+  uint64_t paddr;
+
+  setup_fixture(&proc, &krnl, &mm, &mram, 8);
+  memset(&swp, 0, sizeof(swp));
+  assert(init_memphy(&swp, 4 * PAGING64_PAGESZ, 0) == 0);
+
+  /* 3 pages mapped in RAM: pages 0, 1, 2 (5 RAM frames stay free) */
+  assert(vm_map_ram(&proc, 0, 0, 0, 3, NULL) == 0);
+  assert(count_free_frames(&mram) == 5);
+
+  /* Simulate the eviction of page 1: its RAM frame goes back, the PTE
+   * now points to a swap frame */
+  pte = pte_get_entry(&mm, 1, &proc);
+  fpn = PTE64_GETVAL(pte, PAGING64_PTE_FPN_MASK, PAGING_PTE_FPN_LOBIT);
+  assert(MEMPHY_put_freefp(&mram, fpn) == 0);
+  assert(MEMPHY_get_freefp(&swp, &sfpn) == 0);
+  assert(pte_set_swap(&proc, 1, 0, sfpn) == 0);
+  assert(count_free_frames(&mram) == 6);
+  assert(count_free_frames(&swp) == 3);
+  assert(mm64_translate(&mm, PAGING64_PAGESZ, 1, &paddr) == MM64_ERR_SWAPPED);
+  off = PTE64_GETVAL(pte_get_entry(&mm, 1, &proc), PAGING64_PTE_SWPOFF_MASK,
+                     PAGING_PTE_SWPOFF_LOBIT);
+  assert(off == sfpn);
+
+  /* Release: 2 present pages -> RAM, 1 swapped page -> swap. The pages
+   * that were never mapped must not give anything back. */
+  assert(mm64_release_frames(&mm, &mram, &swp, &rs) == 0);
+  assert(rs.ram_frames == 2 && rs.swap_frames == 1);
+  assert(count_free_frames(&mram) == 8);
+  assert(count_free_frames(&swp) == 4);
+
+  /* Every entry is cleared: a second call is a no-op and the pages fault */
+  assert(mm64_release_frames(&mm, &mram, &swp, &rs) == 0);
+  assert(rs.ram_frames == 0 && rs.swap_frames == 0);
+  assert(count_free_frames(&mram) == 8);
+  assert(count_free_frames(&swp) == 4);
+  assert(mm64_translate(&mm, 0, 1, &paddr) == MM64_ERR_UNMAPPED);
+  assert(mm64_translate(&mm, PAGING64_PAGESZ, 1, &paddr) == MM64_ERR_UNMAPPED);
+
+  /* The tables are still there until mm64_free_tables */
+  mm64_get_tbl_stats(&mm, &st);
+  assert(st.tables[0] == 1 && st.tables[4] == 1);
+  mm64_free_tables(&mm);
+  mm64_get_tbl_stats(&mm, &st);
+  assert(st.bytes == 0);
+
+  /* Bad arguments */
+  assert(mm64_release_frames(NULL, &mram, &swp, &rs) == -1);
+  assert(mm64_release_frames(&mm, NULL, &swp, &rs) == -1);
+  assert(mm64_release_frames(&mm, &mram, &swp, NULL) == 0); /* no tree: nothing to do */
+
+  teardown_fixture(&mm, &mram);
+  {
+    struct framephy_struct *fp = swp.free_fp_list;
+    while (fp != NULL)
+    {
+      struct framephy_struct *next = fp->fp_next;
+      free(fp);
+      fp = next;
+    }
+    free(swp.storage);
+  }
+  printf("test_release_frames: OK\n");
+}
+
+/* A swapped page with no swap device to return it to: the RAM frames are
+ * still given back and the failure is reported */
+static void test_release_frames_no_swap_device(void)
+{
+  struct pcb_t proc; struct krnl_t krnl; struct mm_struct mm; struct memphy_struct mram;
+  struct mm64_release_stats rs;
+
+  setup_fixture(&proc, &krnl, &mm, &mram, 4);
+  assert(vm_map_ram(&proc, 0, 0, 0, 2, NULL) == 0);
+  assert(pte_set_swap(&proc, 1, 0, 3) == 0); /* page 1: swapped, its RAM frame is not returned here */
+
+  assert(mm64_release_frames(&mm, &mram, NULL, &rs) == -1);
+  assert(rs.ram_frames == 1 && rs.swap_frames == 0);
+
+  teardown_fixture(&mm, &mram);
+  printf("test_release_frames_no_swap_device: OK\n");
+}
+
 int main(void)
 {
   test_address_decompose();
@@ -600,6 +718,8 @@ int main(void)
   test_inc_vma_limit();
   test_kmalloc_contiguous_frames();
   test_pg_getval_setval_and_region_io();
+  test_release_frames();
+  test_release_frames_no_swap_device();
 
   printf("ALL test_mm64 TESTS PASSED\n");
   return 0;

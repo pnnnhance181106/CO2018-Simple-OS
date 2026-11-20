@@ -169,11 +169,19 @@ struct mm64_acc_stats {
 	uint64_t faults;       /* translations that failed */
 };
 
+/* Frames given back by mm64_release_frames */
+struct mm64_release_stats {
+	uint64_t ram_frames;  /* frames of present pages, returned to RAM */
+	uint64_t swap_frames; /* frames of swapped pages, returned to swap */
+};
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /* Implemented in mm64.c */
+int mm64_release_frames(struct mm_struct *mm, struct memphy_struct *mram,
+                        struct memphy_struct *swp, struct mm64_release_stats *out);
 int mm64_translate(struct mm_struct *mm, uint64_t vaddr, int user_mode, uint64_t *paddr);
 uint64_t *mm64_get_pte(struct mm_struct *mm, uint64_t pgn, int create);
 void mm64_free_tables(struct mm_struct *mm);

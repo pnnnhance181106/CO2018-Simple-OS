@@ -393,6 +393,83 @@ static void free_table(uint64_t *table, int lvl)
   free(table);
 }
 
+/* Give back the frame of every mapped entry below @table and clear it */
+static int release_table(uint64_t *table, int lvl, struct memphy_struct *mram,
+                         struct memphy_struct *swp, struct mm64_release_stats *rs)
+{
+  unsigned i;
+  int ret = 0;
+
+  for (i = 0; i < PAGING64_PD_ENTRIES; i++)
+  {
+    uint64_t ent = table[i];
+
+    if (ent == 0)
+      continue;
+
+    if (lvl < PAGING64_LEVELS - 1)
+    {
+      if (release_table(MM64_TBL(ent), lvl + 1, mram, swp, rs) != 0)
+        ret = -1;
+      continue;
+    }
+
+    /* PT level: the entry is a PTE */
+    if (PTE64_IS_PRESENT(ent))
+    {
+      addr_t fpn = PTE64_GETVAL(ent, PAGING64_PTE_FPN_MASK, PAGING_PTE_FPN_LOBIT);
+
+      if (MEMPHY_put_freefp(mram, fpn) == 0)
+        rs->ram_frames++;
+      else
+        ret = -1;
+    }
+    else if (PTE64_IS_SWAPPED(ent))
+    {
+      addr_t off = PTE64_GETVAL(ent, PAGING64_PTE_SWPOFF_MASK, PAGING_PTE_SWPOFF_LOBIT);
+
+      if (swp != NULL && MEMPHY_put_freefp(swp, off) == 0)
+        rs->swap_frames++;
+      else
+        ret = -1;
+    }
+    table[i] = 0; /* a second call finds nothing left to release */
+  }
+  return ret;
+}
+
+/*
+ * mm64_release_frames - return every frame an address space still owns
+ * @mm   : address space
+ * @mram : RAM device that gets the frames of present pages
+ * @swp  : swap device that gets the frames of swapped pages (the swap type
+ *         in the PTE is ignored: all of them go to this one device)
+ * @out  : optional, number of frames given back
+ * @ret  : 0, or -1 if a frame could not be returned (the others still are)
+ *
+ * Only the entries that map something are touched: a page that was never
+ * mapped has no frame to give back. Each entry is cleared afterwards, so the
+ * call can be repeated. The tables stay: call mm64_free_tables next.
+ */
+int mm64_release_frames(struct mm_struct *mm, struct memphy_struct *mram,
+                        struct memphy_struct *swp, struct mm64_release_stats *out)
+{
+  struct mm64_release_stats rs = {0, 0};
+  int ret = 0;
+
+  if (mm == NULL || mram == NULL)
+    return -1;
+
+  pthread_mutex_lock(&mm64_lock);
+  if (mm->pgd != NULL)
+    ret = release_table(mm->pgd, 0, mram, swp, &rs);
+  pthread_mutex_unlock(&mm64_lock);
+
+  if (out != NULL)
+    *out = rs;
+  return ret;
+}
+
 /* mm64_free_tables - release every page table of an address space */
 void mm64_free_tables(struct mm_struct *mm)
 {

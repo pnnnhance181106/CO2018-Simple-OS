@@ -15,6 +15,7 @@
 #include "mm.h"
 #ifdef MM64
 #include "mm64.h"
+#include "syscall.h"
 #endif
 
 #include <pthread.h>
@@ -210,22 +211,47 @@ static void * cpu_routine(void * args) {
 		/* Check the status of current process */
 		if (proc == NULL) {
              proc = get_proc();
-}         else if (proc->pc == proc->code->size) {
+        } 
+        else if (proc->pc == proc->code->size) {
 			/* The porcess has finish it job */
-			printf("\tCPU %d: Processed %2d has finished\n",
-				id ,proc->pid);
+
+            int final_dma_failed = 0;
+            pthread_mutex_lock(&dma_state_lock);
+
+            if (proc->dma_state == DMA_PROC_COMPLETED) {
+                final_dma_failed = (proc->dma_result != 0);
+                proc->dma_state = DMA_PROC_IDLE;
+            }
+
+            pthread_mutex_unlock(&dma_state_lock);
+
+            if (final_dma_failed) {
+                fprintf(stderr, "CPU %d: DMA failed for process %u\n", id, proc->pid);
+            }
+            else {
+                printf("\tCPU %d: Processed %2d has finished\n",
+                    id ,proc->pid);
+            }
+                    //xoa khoi sched truoc khi giai phong pcb, neu khong scheduler van se giu con tro den PCB da dc free
+            if (syscall_unregister_process(proc) != 0) {
+                fprintf(stderr, "Cannot unregister PID %u\n", proc->pid);
+                exit(EXIT_FAILURE);
+            }
+            remove_proc(proc);
 			pthread_mutex_lock(&lifecycle_lock);
 
              live_processes--;
 
              pthread_mutex_unlock(&lifecycle_lock);
-
+            //giai phong pcb
              free(proc);
-			proc = get_proc();
+			proc = get_proc(); //lay process tiep theo
 			time_left = 0;
-		}else if (time_left == 0) {
+		}
+        else if (time_left == 0) {
+            //process ket thuc dc kiem tra truoc het quantum, nen process vua chay xong se dc xu ly ket thuc thay vi dua ve queue
 			/* The process has done its job in current time slot */
-			printf("\tCPU %d: Put process %2d to run queue\n",
+			printf("\tCPU %d: Put process %2d to ready queue\n",
 				id, proc->pid);
 			put_proc(proc);
 			proc = get_proc();
@@ -233,14 +259,18 @@ static void * cpu_routine(void * args) {
 		
 		/* Recheck process status after loading new process */
 		if (proc == NULL) {
-         if (os_can_stop_cpu()) {
-        printf("\tCPU %d stopped\n", id);
-        break;
-    }
+            //neu van chua co process, wait or stop
+            if (os_can_stop_cpu()) {
+                printf("\tCPU %d stopped\n", id);
+                break;
+            }
 
-           next_slot(timer_id);
+            next_slot(timer_id);
             continue;
-}        else if (time_left == 0) {
+
+        }        
+        else if (time_left == 0) {
+        //cap quantum moi
 			printf("\tCPU %d: Dispatched process %2d\n",
 				id, proc->pid);
 			time_left = time_slot;
@@ -252,24 +282,47 @@ static void * cpu_routine(void * args) {
 
     pthread_mutex_lock(&dma_state_lock);
 
-    if (proc->dma_state == DMA_PROC_COMPLETED)
-{
-    dma_resume_failed = (proc->dma_result != 0);
-    proc->dma_state = DMA_PROC_IDLE;
-}
+    if (proc->dma_state == DMA_PROC_COMPLETED) {
+        dma_resume_failed = (proc->dma_result != 0);
+        proc->dma_state = DMA_PROC_IDLE;
+    }
 
     pthread_mutex_unlock(&dma_state_lock);
 
-    if (dma_resume_failed)
-{
-    fprintf(stderr, "CPU %d: DMA failed for process %u\n",
-            id, proc->pid);
+    if (dma_resume_failed) {
+        fprintf(stderr, "CPU %d: DMA failed for process %u\n",
+                id, proc->pid);
 
-    proc->pc = proc->code->size;
-    next_slot(timer_id);
-    continue;
-}
-        run(proc);
+        proc->pc = proc->code->size;
+        next_slot(timer_id);
+        continue;
+    }
+    //run(proc); //chay lenh
+
+    //process da het lenh: vong sau se xu ly ket thuc 
+    if (proc->pc >= proc->code->size) {
+        next_slot(timer_id);                                                                                                                                                                                                                                                                 
+        continue;                                                                                                                                                                                                                                                                                   
+    }
+
+    //luu pc truoc khi thuc thi de ghi log
+    unsigned int executed_pc = (unsigned int)proc->pc;
+    
+    //ghi nhan process thuc su duoc chay o tick nay
+    printf("[TRACE] tick=%lu cpu=%d pid=%u prio=%lu pc=%u left=%d\n",
+        (unsigned long)current_time(),
+        id,
+        (unsigned int)proc->pid,
+        (unsigned long)proc->prio,
+        executed_pc,
+        time_left);
+        
+    int run_result = run(proc);
+    
+    printf("[EXEC] PID=%u PC=%u result=%d\n",
+       (unsigned int)proc->pid,
+       executed_pc,
+       run_result);
 
 /* Check if the process submitted an asynchronous DMA request */
     int dma_wait = 0;
@@ -277,42 +330,35 @@ static void * cpu_routine(void * args) {
 
     pthread_mutex_lock(&dma_state_lock);
 
-    if (proc->dma_state == DMA_PROC_SUBMITTED)
-{
+    if (proc->dma_state == DMA_PROC_SUBMITTED) {
     /* DMA is still running: yield the CPU */
-    proc->dma_state = DMA_PROC_WAITING;
-    dma_wait = 1;
-}
-   else if (proc->dma_state == DMA_PROC_COMPLETED)
-{
-    /* DMA finished before the CPU could yield */
-    dma_failed = (proc->dma_result != 0);
-    proc->dma_state = DMA_PROC_IDLE;
-}
+        remove_proc(proc);
+        proc->dma_state = DMA_PROC_WAITING;
+        dma_wait = 1;
+    }
+   else if (proc->dma_state == DMA_PROC_COMPLETED) {
+        /* DMA finished before the CPU could yield */
+        dma_failed = (proc->dma_result != 0);
+        proc->dma_state = DMA_PROC_IDLE;
+    }
 
    pthread_mutex_unlock(&dma_state_lock);
 
-    if (dma_failed)
-{
-    fprintf(stderr, "CPU %d: DMA failed for process %u\n",
-            id, proc->pid);
-    proc->pc = proc->code->size;
-}
+    if (dma_failed) {
+        fprintf(stderr, "CPU %d: DMA failed for process %u\n",
+                id, proc->pid);
+        proc->pc = proc->code->size;
+    }
 
-    if (dma_wait)
-{
+    if (dma_wait) {
     /* Worker will return this process to the ready queue */
-    proc = NULL;
-    time_left = 0;
-}
-   else
-{
-    time_left--;
-}
-
-   next_slot(timer_id);
-		
-		
+        proc = NULL;
+        time_left = 0;
+    }
+    else {
+        time_left--;
+    }
+    next_slot(timer_id);
 	}
 	detach_event(timer_id);
 	pthread_exit(NULL);
@@ -533,7 +579,11 @@ static void * ld_routine(void * args) {
 #endif
 		printf("\tLoaded a process at %s, PID: %d PRIO: %ld\n",
 			ld_processes.path[i], proc->pid, ld_processes.prio[i]);
-		    pthread_mutex_lock(&lifecycle_lock);
+		    if (syscall_register_process(proc) != 0) {
+                fprintf(stderr, "Cannot register PID %u\n", proc->pid);
+                exit(EXIT_FAILURE);
+            }
+            pthread_mutex_lock(&lifecycle_lock);
             live_processes++;
             pthread_mutex_unlock(&lifecycle_lock);
             add_proc(proc);

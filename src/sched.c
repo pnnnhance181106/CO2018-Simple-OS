@@ -50,6 +50,16 @@ void init_scheduler(void) {
 	pthread_mutex_init(&queue_lock, NULL);
 }
 
+//xoa process khoi running_list, khong dua process vao ready queue va khong giai phong process
+void remove_proc(struct pcb_t *proc) {
+	if (proc == NULL) {
+		return;
+	}
+	pthread_mutex_lock(&queue_lock);
+	purgequeue(&running_list, proc);
+	pthread_mutex_unlock(&queue_lock);
+}
+
 #ifdef MLQ_SCHED
 /* 
  *  Stateful design for routine calling
@@ -101,23 +111,24 @@ struct pcb_t *get_mlq_proc(void)
 
 //nhan con tro pcb cua proc vua het time slice, dua lai vao ready queue
 void put_mlq_proc(struct pcb_t * proc) {
+	pthread_mutex_lock(&queue_lock);
 	
 	proc->krnl->ready_queue = &ready_queue; //truy cap truong ready queue cua kernel
 	proc->krnl->mlq_ready_queue = mlq_ready_queue; //truy cap hang doi uu tien
 	proc->krnl->running_list = &running_list; //truy cap cac proc dang chay
 	
-	pthread_mutex_lock(&queue_lock);
 	purgequeue(&running_list, proc); //xoa proc dang chay khoi running_list
 	enqueue(&mlq_ready_queue[proc->prio], proc); //them lai proc vao hang doi tuong ung voi muc uu tien cua no
 	pthread_mutex_unlock(&queue_lock);
 }
 
 void add_mlq_proc(struct pcb_t * proc) {
+	pthread_mutex_lock(&queue_lock);
+	
 	proc->krnl->ready_queue = &ready_queue;
 	proc->krnl->mlq_ready_queue = mlq_ready_queue;
 	proc->krnl->running_list = &running_list;
 
-	pthread_mutex_lock(&queue_lock);
 	enqueue(&mlq_ready_queue[proc->prio], proc);
 	pthread_mutex_unlock(&queue_lock);	
 }

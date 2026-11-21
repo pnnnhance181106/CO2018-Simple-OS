@@ -576,6 +576,69 @@ static void test_pg_getval_setval_and_region_io(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* 12. copy_from_user across a page boundary and bounds validation     */
+/* ------------------------------------------------------------------ */
+
+static void test_copy_from_user(void)
+{
+  struct pcb_t proc;
+  struct krnl_t krnl;
+  struct mm_struct user_mm, kernel_mm;
+  struct memphy_struct mram;
+  struct vm_rg_struct *dst_rg;
+  const addr_t src_start = 0x3ffc;
+  const addr_t src_size = 8;
+  const uint32_t copy_offset = 1;
+  const uint32_t copy_size = 6;
+  BYTE got;
+
+  setup_fixture(&proc, &krnl, &user_mm, &mram, 8);
+  assert(init_mm(&kernel_mm, &proc) == 0);
+  krnl.mm = &kernel_mm;
+
+  assert(pte_set_fpn(&user_mm, PAGING64_PGN(0x3000), 6, &proc) == 0);
+  assert(pte_set_fpn(&user_mm, PAGING64_PGN(0x4000), 7, &proc) == 0);
+  user_mm.mmap->vm_start = 0x3000;
+  user_mm.mmap->vm_end = 0x5000;
+  user_mm.mmap->sbrk = 0x5000;
+  user_mm.symrgtbl[1].vmaid = 0;
+  user_mm.symrgtbl[1].rg_start = src_start;
+  user_mm.symrgtbl[1].rg_end = src_start + src_size;
+
+  assert(libkmem_malloc(&proc, 16, 2) == 0);
+  dst_rg = get_symrg_byid(&kernel_mm, 2);
+  assert(dst_rg != NULL);
+
+  for (uint32_t i = 0; i < src_size; i++)
+    assert(pg_setval(&user_mm, src_start + i, (BYTE)(0x20 + i), &proc) == 0);
+  for (uint32_t i = 0; i < 16; i++)
+    assert(pg_setval(&kernel_mm, dst_rg->rg_start + i, 0xee, &proc) == 0);
+
+  assert(libkmem_copy_from_user(&proc, 1, 2, copy_offset, copy_size) == 0);
+  assert(pg_getval(&kernel_mm, dst_rg->rg_start, &got, &proc) == 0);
+  assert(got == (BYTE)0xee);
+  for (uint32_t i = 0; i < copy_size; i++)
+  {
+    assert(pg_getval(&kernel_mm, dst_rg->rg_start + copy_offset + i,
+                     &got, &proc) == 0);
+    assert(got == (BYTE)(0x20 + copy_offset + i));
+  }
+  assert(pg_getval(&kernel_mm, dst_rg->rg_start + copy_offset + copy_size,
+                   &got, &proc) == 0);
+  assert(got == (BYTE)0xee);
+
+  assert(libkmem_copy_from_user(&proc, 1, 2, 3, 6) == -1);
+  assert(libkmem_copy_from_user(&proc, 1, 3, 0, 1) == -1);
+
+  mm64_free_tables(&kernel_mm);
+  free(kernel_mm.mmap->vm_freerg_list);
+  free(kernel_mm.mmap);
+  teardown_fixture(&user_mm, &mram);
+
+  printf("test_copy_from_user: OK\n");
+}
+
+/* ------------------------------------------------------------------ */
 
 int main(void)
 {
@@ -590,6 +653,7 @@ int main(void)
   test_inc_vma_limit();
   test_kmalloc_contiguous_frames();
   test_pg_getval_setval_and_region_io();
+  test_copy_from_user();
 
   printf("ALL test_mm64 TESTS PASSED\n");
   return 0;

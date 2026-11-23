@@ -168,15 +168,29 @@ int get_free_vmrg_area(struct pcb_t *caller, int vmaid, addr_t size, struct vm_r
 int inc_vma_limit(struct pcb_t *caller, int vmaid, addr_t inc_sz);
 struct vm_rg_struct *get_vm_area_node_at_brk(struct pcb_t *caller, int vmaid, addr_t size);
 int find_victim_page(struct mm_struct* mm, addr_t *pgn);
+int paging64_swap_out_one(struct pcb_t *caller);
 struct vm_area_struct *get_vma_by_num(struct mm_struct *mm, int vmaid);
 
 /* MEM/PHY protypes */
 int MEMPHY_get_freefp(struct memphy_struct *mp, addr_t *fpn);
+int MEMPHY_get_freefp_owned(struct memphy_struct *mp, addr_t *fpn,
+                            struct mm_struct *owner);
 int MEMPHY_put_freefp(struct memphy_struct *mp, addr_t fpn);
+int MEMPHY_get_freefp_range(struct memphy_struct *mp, int page_count,
+                            addr_t max_fpn, addr_t *first_fpn);
+int MEMPHY_get_freefp_range_owned(struct memphy_struct *mp, int page_count,
+                                  addr_t max_fpn, addr_t *first_fpn,
+                                  struct mm_struct *owner);
+int MEMPHY_put_freefp_range(struct memphy_struct *mp, addr_t first_fpn,
+                            int page_count);
+int MEMPHY_frame_owned(struct memphy_struct *mp, addr_t fpn,
+                       struct mm_struct *owner);
+int MEMPHY_release_owner(struct memphy_struct *mp, struct mm_struct *owner);
 int MEMPHY_read(struct memphy_struct * mp, addr_t addr, BYTE *value);
 int MEMPHY_write(struct memphy_struct * mp, addr_t addr, BYTE data);
 int MEMPHY_dump(struct memphy_struct * mp);
 int init_memphy(struct memphy_struct *mp, addr_t max_size, int randomflg);
+int free_pcb_memph(struct pcb_t *caller);
 
 /* print list */
 int print_list_fp(struct framephy_struct *fp);

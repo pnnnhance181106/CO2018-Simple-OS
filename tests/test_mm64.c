@@ -4,16 +4,40 @@
  * Unit tests for the 64-bit, 5-level demand-paged page table
  * (include/mm64.h, src/mm64.c) and its integration with src/mm-vm.c.
  *
- * Linked directly against src/mm64.c, src/mm-vm.c and src/mm-memphy.c
- * (no mocks needed: these three files are self-contained once MM64 is
- * defined). Build target: `make test-mm64`.
+ * Build target: `make test-mm64`.
  */
 #include "mm64.h"
 #include "common.h"
+#include "libmem.h"
+#include "syscall.h"
+#include "sysbus.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+
+int _syscall(struct krnl_t *krnl, uint32_t pid, uint32_t syscall_num,
+             struct sc_regs *regs)
+{
+  (void)krnl;
+  (void)pid;
+  (void)syscall_num;
+  (void)regs;
+  return -1;
+}
+
+int do_dma(struct pcb_t *caller, uint64_t source, uint64_t destination,
+           uint64_t length)
+{
+  void *src = memory_bank_get_ptr(source);
+  void *dst = memory_bank_get_ptr(destination);
+  (void)caller;
+  if (src == NULL || dst == NULL || length > memory_bank_get_size() - source ||
+      length > memory_bank_get_size() - destination)
+    return -1;
+  memmove(dst, src, (size_t)length);
+  return 0;
+}
 
 /* ------------------------------------------------------------------ */
 /* Fixtures                                                            */
@@ -43,6 +67,7 @@ static void teardown_fixture(struct mm_struct *mm, struct memphy_struct *mram)
   struct vm_area_struct *vma = mm->mmap;
   struct pgn_t *pg = mm->fifo_pgn;
 
+  assert(MEMPHY_release_owner(mram, mm) >= 0);
   mm64_free_tables(mm);
 
   while (pg != NULL)
@@ -68,20 +93,6 @@ static void teardown_fixture(struct mm_struct *mm, struct memphy_struct *mram)
     vma = next_vma;
   }
 
-  /* Return every frame handed out by alloc_pages_range()/vm_map_ram()
-   * back to the free list so MEMPHY_dump()/leak checks stay clean. */
-  {
-    struct framephy_struct *used = mram->used_fp_list;
-    while (used != NULL)
-    {
-      struct framephy_struct *next = used->fp_next;
-      MEMPHY_put_freefp(mram, used->fpn);
-      free(used);
-      used = next;
-    }
-    mram->used_fp_list = NULL;
-  }
-
   {
     struct framephy_struct *free_fp = mram->free_fp_list;
     while (free_fp != NULL)
@@ -91,7 +102,184 @@ static void teardown_fixture(struct mm_struct *mm, struct memphy_struct *mram)
       free_fp = next;
     }
   }
+  {
+    struct framephy_struct *used_fp = mram->used_fp_list;
+    while (used_fp != NULL)
+    {
+      struct framephy_struct *next = used_fp->fp_next;
+      free(used_fp);
+      used_fp = next;
+    }
+  }
   free(mram->storage);
+}
+
+static void test_memphy_frame_ownership(void)
+{
+  struct memphy_struct mram;
+  struct mm_struct first_owner, second_owner;
+  addr_t first_fpn, second_fpn;
+
+  memset(&mram, 0, sizeof(mram));
+  memset(&first_owner, 0, sizeof(first_owner));
+  memset(&second_owner, 0, sizeof(second_owner));
+  assert(init_memphy(&mram, 2 * PAGING64_PAGESZ, 1) == 0);
+
+  assert(MEMPHY_get_freefp_owned(&mram, &first_fpn, &first_owner) == 0);
+  assert(MEMPHY_get_freefp_owned(&mram, &second_fpn, &second_owner) == 0);
+  assert(first_fpn != second_fpn);
+  assert(MEMPHY_frame_owned(&mram, first_fpn, &first_owner));
+  assert(!MEMPHY_frame_owned(&mram, first_fpn, &second_owner));
+  assert(MEMPHY_put_freefp(&mram, first_fpn) == 0);
+  assert(MEMPHY_put_freefp(&mram, first_fpn) == -1);
+  assert(MEMPHY_release_owner(&mram, &second_owner) == 1);
+  assert(!MEMPHY_frame_owned(&mram, second_fpn, &second_owner));
+
+  while (mram.free_fp_list != NULL)
+  {
+    struct framephy_struct *next = mram.free_fp_list->fp_next;
+    free(mram.free_fp_list);
+    mram.free_fp_list = next;
+  }
+  free(mram.storage);
+  printf("test_memphy_frame_ownership: OK\n");
+}
+
+static void test_find_victim_single_page(void)
+{
+  struct mm_struct mm;
+  addr_t victim = 0;
+
+  memset(&mm, 0, sizeof(mm));
+  assert(enlist_pgn_node(&mm.fifo_pgn, 42) == 0);
+  assert(find_victim_page(&mm, &victim) == 0);
+  assert(victim == 42);
+  assert(mm.fifo_pgn == NULL);
+  assert(find_victim_page(&mm, &victim) == -1);
+  printf("test_find_victim_single_page: OK\n");
+}
+
+static void test_process_memory_cleanup(void)
+{
+  struct pcb_t proc;
+  struct pcb_t other_proc;
+  struct krnl_t krnl;
+  struct mm_struct mm, other_mm;
+  struct memphy_struct mram, mswp[PAGING_MAX_MMSWP];
+  struct memphy_struct *swap_devices[PAGING_MAX_MMSWP];
+  struct framephy_struct *frames = NULL;
+  struct vm_rg_struct mapped_rg;
+  addr_t swpfpn;
+  int i;
+
+  setup_fixture(&proc, &krnl, &mm, &mram, 3);
+  for (i = 0; i < PAGING_MAX_MMSWP; i++)
+  {
+    memset(&mswp[i], 0, sizeof(mswp[i]));
+    assert(init_memphy(&mswp[i], PAGING64_PAGESZ, 1) == 0);
+    swap_devices[i] = &mswp[i];
+  }
+  krnl.mswp = swap_devices;
+  krnl.active_mswp = swap_devices[0];
+
+  assert(alloc_pages_range(&proc, 1, &frames) == 0);
+  assert(vmap_page_range(&proc, 0x1000, 1, frames, &mapped_rg) == 1);
+  assert(MEMPHY_get_freefp_owned(krnl.active_mswp, &swpfpn, &mm) == 0);
+  free(frames);
+
+  memset(&other_proc, 0, sizeof(other_proc));
+  assert(init_mm(&other_mm, &other_proc) == 0);
+  other_proc.mm = &other_mm;
+  other_proc.krnl = &krnl;
+  assert(__mm_swap_page(&other_proc, 0, swpfpn) == -1);
+  assert(__mm_swap_page(&proc, 0, swpfpn) == 0);
+
+  assert(mm.pgd != NULL);
+  assert(MEMPHY_frame_owned(&mram, 0, &mm));
+  assert(MEMPHY_frame_owned(krnl.active_mswp, swpfpn, &mm));
+  assert(free_pcb_memph(&proc) == 0);
+  assert(mm.pgd == NULL);
+  assert(mm.mmap == NULL);
+  assert(mm.fifo_pgn == NULL);
+  assert(!MEMPHY_frame_owned(&mram, 0, &mm));
+  assert(!MEMPHY_frame_owned(krnl.active_mswp, swpfpn, &mm));
+
+  mm64_free_tables(&other_mm);
+  free(other_mm.mmap->vm_freerg_list);
+  free(other_mm.mmap);
+  teardown_fixture(&mm, &mram);
+  for (i = 0; i < PAGING_MAX_MMSWP; i++)
+  {
+    struct framephy_struct *fp = mswp[i].free_fp_list;
+    while (fp != NULL)
+    {
+      struct framephy_struct *next = fp->fp_next;
+      free(fp);
+      fp = next;
+    }
+    free(mswp[i].storage);
+  }
+  printf("test_process_memory_cleanup: OK\n");
+}
+
+static void test_fifo_swap_and_pagein(void)
+{
+  struct pcb_t proc;
+  struct krnl_t krnl;
+  struct mm_struct mm;
+  struct memphy_struct mram, mswp[PAGING_MAX_MMSWP];
+  struct memphy_struct *swap_devices[PAGING_MAX_MMSWP];
+  struct framephy_struct *frames = NULL;
+  struct vm_rg_struct mapped_rg;
+  addr_t first_fpn, second_fpn;
+  uint64_t pte;
+  BYTE value = 0;
+  int i;
+
+  setup_fixture(&proc, &krnl, &mm, &mram, 2);
+  for (i = 0; i < PAGING_MAX_MMSWP; i++)
+  {
+    memset(&mswp[i], 0, sizeof(mswp[i]));
+    assert(init_memphy(&mswp[i], 2 * PAGING64_PAGESZ, 1) == 0);
+    swap_devices[i] = &mswp[i];
+  }
+  krnl.mswp = swap_devices;
+  krnl.active_mswp = swap_devices[0];
+  krnl.active_mswp_id = 0;
+
+  assert(alloc_pages_range(&proc, 2, &frames) == 0);
+  first_fpn = frames->fpn;
+  second_fpn = frames->fp_next->fpn;
+  assert(vmap_page_range(&proc, 0x1000, 2, frames, &mapped_rg) == 2);
+  free(frames->fp_next);
+  free(frames);
+
+  assert(pg_setval(&mm, 0x1000, 0xa1, &proc) == 0);
+  assert(pg_setval(&mm, 0x2000, 0xb2, &proc) == 0);
+  assert(MEMPHY_frame_owned(&mram, first_fpn, &mm));
+  assert(MEMPHY_frame_owned(&mram, second_fpn, &mm));
+
+  assert(vm_map_ram(&proc, 0, 0, 0x3000, 1, &mapped_rg) == 0);
+  pte = pte_get_entry(&mm, PAGING64_PGN(0x1000), &proc);
+  assert(PTE64_IS_SWAPPED(pte));
+  assert(pg_getval(&mm, 0x1000, &value, &proc) == 0);
+  assert((unsigned char)value == 0xa1);
+  assert(PTE64_IS_PRESENT(pte_get_entry(&mm, PAGING64_PGN(0x1000), &proc)));
+
+  assert(free_pcb_memph(&proc) == 0);
+  teardown_fixture(&mm, &mram);
+  for (i = 0; i < PAGING_MAX_MMSWP; i++)
+  {
+    struct framephy_struct *fp = mswp[i].free_fp_list;
+    while (fp != NULL)
+    {
+      struct framephy_struct *next = fp->fp_next;
+      free(fp);
+      fp = next;
+    }
+    free(mswp[i].storage);
+  }
+  printf("test_fifo_swap_and_pagein: OK\n");
 }
 
 /* ------------------------------------------------------------------ */
@@ -393,6 +581,7 @@ static void test_inc_vma_limit(void)
 {
   struct pcb_t proc; struct krnl_t krnl; struct mm_struct mm; struct memphy_struct mram;
   struct vm_area_struct *vma0;
+  struct vm_rg_struct *freelist_before;
   uint64_t paddr;
 
   setup_fixture(&proc, &krnl, &mm, &mram, 8);
@@ -400,38 +589,404 @@ static void test_inc_vma_limit(void)
   vma0 = get_vma_by_num(&mm, 0);
   assert(vma0 != NULL);
   assert(vma0->vm_start == 0 && vma0->vm_end == 0 && vma0->sbrk == 0);
+  freelist_before = vma0->vm_freerg_list; /* init_mm seeds an empty [0,0) node */
 
-  /* Ask for 100 bytes: rounds up to exactly 1 page */
+  /* Convention: sbrk advances by the exact byte count requested, vm_end is
+   * rounded up to a page boundary, and the free list is left untouched
+   * (__alloc uses the old sbrk as the region start itself). */
+
+  /* 100 bytes: sbrk=100, one page mapped */
   assert(inc_vma_limit(&proc, 0, 100) == 0);
+  assert(vma0->sbrk == 100);
   assert(vma0->vm_end == PAGING64_PAGESZ);
-  assert(vma0->sbrk == PAGING64_PAGESZ);
-  assert(vma0->vm_freerg_list != NULL);
-  assert(vma0->vm_freerg_list->rg_start == 0);
-  assert(vma0->vm_freerg_list->rg_end == PAGING64_PAGESZ);
+  assert(vma0->vm_freerg_list == freelist_before);
 
-  /* Ask for another 100 bytes: a brand-new page, [4096, 8192) */
+  /* Another 100 bytes still fits in the mapped page: no new mapping */
   assert(inc_vma_limit(&proc, 0, 100) == 0);
-  assert(vma0->vm_end == 2 * PAGING64_PAGESZ);
-  assert(vma0->sbrk == 2 * PAGING64_PAGESZ);
+  assert(vma0->sbrk == 200);
+  assert(vma0->vm_end == PAGING64_PAGESZ);
+  assert(mm64_translate(&mm, 0, 1, &paddr) == 0);
+  assert(mm64_translate(&mm, PAGING64_PAGESZ, 1, &paddr) == MM64_ERR_UNMAPPED);
 
-  /* Both pages must now be mapped and translatable */
+  /* 5000 bytes crosses the page boundary: sbrk=5200, needs exactly one more
+   * page (the remainder of page 0 is reused), vm_end=8192 */
+  assert(inc_vma_limit(&proc, 0, 5000) == 0);
+  assert(vma0->sbrk == 5200);
+  assert(vma0->vm_end == 2 * PAGING64_PAGESZ);
   assert(mm64_translate(&mm, 0, 1, &paddr) == 0);
   assert(mm64_translate(&mm, PAGING64_PAGESZ, 1, &paddr) == 0);
-  /* The page right after is still unmapped */
   assert(mm64_translate(&mm, 2 * PAGING64_PAGESZ, 1, &paddr) == MM64_ERR_UNMAPPED);
 
-  /* Defensive rejects */
+  /* Defensive rejects: sbrk/vm_end must stay unchanged */
   assert(inc_vma_limit(NULL, 0, 100) == -1);
   assert(inc_vma_limit(&proc, 99 /* no such vma */, 100) == -1);
+  assert(inc_vma_limit(&proc, 0, 0) == -1);
+  assert(vma0->sbrk == 5200 && vma0->vm_end == 2 * PAGING64_PAGESZ);
+
+  /* Out of RAM: 8 frames total, 2 used, asking for 7 more pages must fail
+   * cleanly without moving sbrk/vm_end */
+  assert(inc_vma_limit(&proc, 0, 7 * PAGING64_PAGESZ) == -1);
+  assert(vma0->sbrk == 5200 && vma0->vm_end == 2 * PAGING64_PAGESZ);
 
   teardown_fixture(&mm, &mram);
   printf("test_inc_vma_limit: OK\n");
 }
 
 /* ------------------------------------------------------------------ */
+/* 10. kmalloc: kernel virtual space backed by contiguous RAM frames   */
+/* ------------------------------------------------------------------ */
+
+static void test_kmalloc_contiguous_frames(void)
+{
+  struct pcb_t proc;
+  struct krnl_t krnl;
+  struct mm_struct user_mm, kernel_mm;
+  struct memphy_struct mram;
+  struct vm_rg_struct *first, *second;
+  addr_t alloc_addr, first_fpn, pgn, drained[8];
+  uint64_t paddr;
+  int i;
+
+  setup_fixture(&proc, &krnl, &user_mm, &mram, 8);
+  assert(init_mm(&kernel_mm, &proc) == 0);
+  krnl.mm = &kernel_mm;
+
+  for (i = 0; i < 8; i++)
+    assert(MEMPHY_get_freefp(&mram, &drained[i]) == 0);
+  for (i = 0; i < 8; i += 2)
+    assert(MEMPHY_put_freefp(&mram, drained[i]) == 0);
+  assert(libkmem_malloc(&proc, PAGING64_PAGESZ + 1, 0) != 0);
+  assert(kernel_mm.symrgtbl[0].rg_start == kernel_mm.symrgtbl[0].rg_end);
+  assert(kernel_mm.mmap->sbrk == 0);
+  for (i = 1; i < 8; i += 2)
+    assert(MEMPHY_put_freefp(&mram, drained[i]) == 0);
+
+  assert(libkmem_malloc(&proc, PAGING64_PAGESZ + 1, 0) == 0);
+  first = get_symrg_byid(&kernel_mm, 0);
+  assert(first != NULL);
+  assert(first->rg_start == KERNEL_BASE_ADDR);
+  assert(first->rg_end == first->rg_start + PAGING64_PAGESZ + 1);
+
+  assert(__kmalloc(&proc, 0, 1, PAGING64_PAGESZ, &alloc_addr) == 0);
+  second = get_symrg_byid(&kernel_mm, 1);
+  assert(second != NULL && alloc_addr == second->rg_start);
+  assert(second->rg_start == first->rg_start + 2 * PAGING64_PAGESZ);
+
+  pgn = PAGING64_PGN(first->rg_start);
+  first_fpn = PTE64_GETVAL(pte_get_entry(&kernel_mm, pgn, &proc),
+                           PAGING64_PTE_FPN_MASK, PAGING_PTE_FPN_LOBIT);
+  for (i = 0; i < 3; i++)
+  {
+    assert(mm64_translate(&kernel_mm,
+                          first->rg_start + (addr_t)i * PAGING64_PAGESZ,
+                          0, &paddr) == 0);
+    assert(paddr == (first_fpn + (addr_t)i) * PAGING64_PAGESZ);
+  }
+
+  alloc_addr = 123;
+  assert(__kmalloc(&proc, 0, 1, 1, &alloc_addr) != 0);
+  assert(alloc_addr == 0);
+  assert(libkmem_malloc(&proc, 0, 2) != 0);
+  assert(libkmem_malloc(&proc, 1, PAGING_MAX_SYMTBL_SZ) != 0);
+
+  assert(MEMPHY_put_freefp_range(&mram, first_fpn, 3) == 0);
+  mm64_free_tables(&kernel_mm);
+  free(kernel_mm.mmap->vm_freerg_list);
+  free(kernel_mm.mmap);
+  teardown_fixture(&user_mm, &mram);
+
+  printf("test_kmalloc_contiguous_frames: OK\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* 11. page memory access via pg_getval/pg_setval + region I/O        */
+/* ------------------------------------------------------------------ */
+
+static void test_pg_getval_setval_and_region_io(void)
+{
+  struct pcb_t proc; struct krnl_t krnl; struct mm_struct mm; struct memphy_struct mram;
+  struct vm_area_struct *kernel_vma;
+  BYTE got = 0;
+  uint32_t destination = 0xdeadbeefU;
+  const BYTE pattern = 0x5a;
+  const addr_t region_start = 0x3000;
+  const addr_t region_size = 64;
+  const addr_t high_addr = 0x0000000100003000ULL;
+  const addr_t kernel_addr = KERNEL_BASE_ADDR;
+
+  setup_fixture(&proc, &krnl, &mm, &mram, 4);
+
+  assert(pte_set_fpn(&mm, PAGING64_PGN(region_start), 0, &proc) == 0);
+  assert(pte_set_fpn(&mm, PAGING64_PGN(region_start + PAGING64_PAGESZ), 1, &proc) == 0);
+  assert(pte_set_fpn(&mm, PAGING64_PGN(high_addr), 2, &proc) == 0);
+  assert(pte_set_fpn(&mm, PAGING64_PGN(kernel_addr), 3, &proc) == 0);
+  mm.mmap->vm_start = region_start;
+  mm.mmap->vm_end = region_start + PAGING64_PAGESZ;
+  mm.mmap->sbrk = region_start + region_size;
+  mm.symrgtbl[0].rg_start = region_start;
+  mm.symrgtbl[0].rg_end = region_start + region_size;
+
+  /* Distinct 4-KiB pages, including a high 64-bit user address, stay separate. */
+  assert(pg_setval(&mm, region_start, pattern, &proc) == 0);
+  assert(pg_setval(&mm, region_start + PAGING64_PAGESZ, 0x6b, &proc) == 0);
+  assert(pg_setval(&mm, high_addr, 0x7c, &proc) == 0);
+  assert(pg_getval(&mm, region_start, &got, &proc) == 0);
+  assert(got == pattern);
+  assert(pg_getval(&mm, region_start + PAGING64_PAGESZ, &got, &proc) == 0);
+  assert(got == 0x6b);
+  assert(pg_getval(&mm, high_addr, &got, &proc) == 0);
+  assert(got == 0x7c);
+  assert(mram.storage[0] == pattern);
+  assert(mram.storage[PAGING64_PAGESZ] == 0x6b);
+  assert(mram.storage[2 * PAGING64_PAGESZ] == 0x7c);
+  assert(pg_setval(&mm, region_start + 2 * PAGING64_PAGESZ, 0x11, &proc) == -1);
+  assert(mram.storage[0] == pattern);
+  /* Failed user accesses preserve both the output and the underlying data. */
+  assert(libread(&proc, 0, region_size, &destination) == -1);
+  assert(destination == 0xdeadbeefU);
+  assert(__write(&proc, 0, 0, region_size, 0x11) == -1);
+  assert(mram.storage[7] == 0);
+
+  kernel_vma = calloc(1, sizeof(*kernel_vma));
+  assert(kernel_vma != NULL);
+  kernel_vma->vm_id = 1;
+  kernel_vma->vm_start = kernel_addr;
+  kernel_vma->vm_end = kernel_addr + PAGING64_PAGESZ;
+  kernel_vma->sbrk = kernel_addr + 1;
+  kernel_vma->vm_mm = &mm;
+  mm.mmap->vm_next = kernel_vma;
+  mm.symrgtbl[1].vmaid = 1;
+  mm.symrgtbl[1].rg_start = kernel_addr;
+  mm.symrgtbl[1].rg_end = kernel_addr + 1;
+  assert(__read(&proc, 1, 1, 0, &got) == -1);
+  assert(__write(&proc, 1, 1, 0, 0x44) == -1);
+  assert(mram.storage[3 * PAGING64_PAGESZ] == 0);
+  assert(__free(&proc, 1, 1) == 0);
+  assert(kernel_vma->vm_freerg_list != NULL);
+  assert(kernel_vma->vm_freerg_list->rg_start == kernel_addr);
+  assert(kernel_vma->vm_freerg_list->rg_end == kernel_addr + 1);
+
+  assert(__write(&proc, 0, 0, 7, 0x33) == 0);
+  assert(__read(&proc, 0, 0, 7, &got) == 0);
+  assert(got == 0x33);
+
+  teardown_fixture(&mm, &mram);
+  printf("test_pg_getval_setval_and_region_io: OK\n");
+}
+
+static void test_copy_user_kernel(void)
+{
+  struct pcb_t proc;
+  struct krnl_t krnl;
+  struct mm_struct user_mm, kernel_mm;
+  struct memphy_struct mram;
+  const addr_t user_start = 0x1000;
+  const addr_t kernel_start = KERNEL_BASE_ADDR;
+  const BYTE from_user[] = {0x11, 0x22, 0x33, 0x44};
+  BYTE got;
+  int i;
+
+  setup_fixture(&proc, &krnl, &user_mm, &mram, 4);
+  assert(init_mm(&kernel_mm, &proc) == 0);
+  krnl.mm = &kernel_mm;
+
+  assert(pte_set_fpn(&user_mm, PAGING64_PGN(user_start), 0, &proc) == 0);
+  assert(pte_set_fpn(&kernel_mm, PAGING64_PGN(kernel_start), 1, &proc) == 0);
+  user_mm.mmap->vm_start = user_start;
+  user_mm.mmap->vm_end = user_start + PAGING64_PAGESZ;
+  user_mm.mmap->sbrk = user_start + sizeof(from_user);
+  user_mm.symrgtbl[0].rg_start = user_start;
+  user_mm.symrgtbl[0].rg_end = user_start + sizeof(from_user);
+
+  kernel_mm.mmap->vm_start = kernel_start;
+  kernel_mm.mmap->vm_end = kernel_start + PAGING64_PAGESZ;
+  kernel_mm.mmap->sbrk = kernel_start + sizeof(from_user);
+  kernel_mm.symrgtbl[0].rg_start = kernel_start;
+  kernel_mm.symrgtbl[0].rg_end = kernel_start + sizeof(from_user);
+
+  for (i = 0; i < (int)sizeof(from_user); i++)
+    assert(pg_setval(&user_mm, user_start + (addr_t)i, from_user[i], &proc) == 0);
+
+  assert(libkmem_copy_from_user(&proc, 0, 0, 0, sizeof(from_user)) == 0);
+  for (i = 0; i < (int)sizeof(from_user); i++)
+  {
+    assert(pg_getval(&kernel_mm, kernel_start + (addr_t)i, &got, &proc) == 0);
+    assert(got == from_user[i]);
+  }
+
+  assert(pg_setval(&kernel_mm, kernel_start + 1, 0x7a, &proc) == 0);
+  assert(libkmem_copy_to_user(&proc, 0, 0, 0, sizeof(from_user)) == 0);
+  assert(pg_getval(&user_mm, user_start + 1, &got, &proc) == 0);
+  assert(got == 0x7a);
+  assert(libkmem_copy_from_user(&proc, 0, 0, sizeof(from_user) - 1, 2) == -1);
+
+  mm64_free_tables(&kernel_mm);
+  free(kernel_mm.mmap->vm_freerg_list);
+  free(kernel_mm.mmap);
+  teardown_fixture(&user_mm, &mram);
+  printf("test_copy_user_kernel: OK\n");
+}
+
+static void test_dma_memcpy(void)
+{
+  struct pcb_t proc;
+  struct krnl_t krnl;
+  struct mm_struct user_mm, kernel_mm;
+  struct memphy_struct mram;
+  const addr_t user_start = 0x4000;
+  const addr_t kernel_start = KERNEL_BASE_ADDR;
+  const BYTE expected[] = {0x12, 0x34, 0x56, 0x78, 0x9a};
+  BYTE value;
+  int i;
+
+  setup_fixture(&proc, &krnl, &user_mm, &mram, 3);
+  assert(init_mm(&kernel_mm, &proc) == 0);
+  krnl.mm = &kernel_mm;
+  assert(pte_set_fpn(&user_mm, PAGING64_PGN(user_start), 0, &proc) == 0);
+  assert(pte_set_fpn(&kernel_mm, PAGING64_PGN(kernel_start), 1, &proc) == 0);
+
+  user_mm.mmap->vm_start = user_start;
+  user_mm.mmap->vm_end = user_start + PAGING64_PAGESZ;
+  user_mm.symrgtbl[0].rg_start = user_start;
+  user_mm.symrgtbl[0].rg_end = user_start + sizeof(expected);
+  kernel_mm.mmap->vm_start = kernel_start;
+  kernel_mm.mmap->vm_end = kernel_start + PAGING64_PAGESZ;
+  kernel_mm.symrgtbl[0].rg_start = kernel_start;
+  kernel_mm.symrgtbl[0].rg_end = kernel_start + sizeof(expected);
+
+  for (i = 0; i < (int)sizeof(expected); i++)
+    assert(pg_setval(&user_mm, user_start + (addr_t)i, expected[i], &proc) == 0);
+
+  assert(libmem_dma_memcpy(&proc, 0, 0, 0, sizeof(expected)) == 0);
+  for (i = 0; i < (int)sizeof(expected); i++)
+  {
+    assert(pg_getval(&kernel_mm, kernel_start + (addr_t)i, &value, &proc) == 0);
+    assert(value == expected[i]);
+  }
+  assert(libmem_dma_memcpy(&proc, 0, 0, sizeof(expected), 1) == -1);
+
+  mm64_free_tables(&kernel_mm);
+  free(kernel_mm.mmap->vm_freerg_list);
+  free(kernel_mm.mmap);
+  teardown_fixture(&user_mm, &mram);
+  printf("test_dma_memcpy: OK\n");
+}
+
+/* ------------------------------------------------------------------ */
+
+/* ------------------------------------------------------------------ */
+/* 12. mm64_release_frames: give back RAM and swap frames, once        */
+/* ------------------------------------------------------------------ */
+
+/* Number of frames in the free list of @mp (drains it, then refills it) */
+static int count_free_frames(struct memphy_struct *mp)
+{
+  addr_t fpn[64];
+  int n = 0, i;
+
+  while (n < 64 && MEMPHY_get_freefp(mp, &fpn[n]) == 0)
+    n++;
+  for (i = 0; i < n; i++)
+    assert(MEMPHY_put_freefp(mp, fpn[i]) == 0);
+  return n;
+}
+
+static void test_release_frames(void)
+{
+  struct pcb_t proc; struct krnl_t krnl; struct mm_struct mm; struct memphy_struct mram;
+  struct memphy_struct swp;
+  struct mm64_release_stats rs;
+  struct mm64_tbl_stats st;
+  addr_t pte, fpn, sfpn, off;
+  uint64_t paddr;
+
+  setup_fixture(&proc, &krnl, &mm, &mram, 8);
+  memset(&swp, 0, sizeof(swp));
+  assert(init_memphy(&swp, 4 * PAGING64_PAGESZ, 0) == 0);
+
+  /* 3 pages mapped in RAM: pages 0, 1, 2 (5 RAM frames stay free) */
+  assert(vm_map_ram(&proc, 0, 0, 0, 3, NULL) == 0);
+  assert(count_free_frames(&mram) == 5);
+
+  /* Simulate the eviction of page 1: its RAM frame goes back, the PTE
+   * now points to a swap frame */
+  pte = pte_get_entry(&mm, 1, &proc);
+  fpn = PTE64_GETVAL(pte, PAGING64_PTE_FPN_MASK, PAGING_PTE_FPN_LOBIT);
+  assert(MEMPHY_put_freefp(&mram, fpn) == 0);
+  assert(MEMPHY_get_freefp(&swp, &sfpn) == 0);
+  assert(pte_set_swap(&proc, 1, 0, sfpn) == 0);
+  assert(count_free_frames(&mram) == 6);
+  assert(count_free_frames(&swp) == 3);
+  assert(mm64_translate(&mm, PAGING64_PAGESZ, 1, &paddr) == MM64_ERR_SWAPPED);
+  off = PTE64_GETVAL(pte_get_entry(&mm, 1, &proc), PAGING64_PTE_SWPOFF_MASK,
+                     PAGING_PTE_SWPOFF_LOBIT);
+  assert(off == sfpn);
+
+  /* Release: 2 present pages -> RAM, 1 swapped page -> swap. The pages
+   * that were never mapped must not give anything back. */
+  assert(mm64_release_frames(&mm, &mram, &swp, &rs) == 0);
+  assert(rs.ram_frames == 2 && rs.swap_frames == 1);
+  assert(count_free_frames(&mram) == 8);
+  assert(count_free_frames(&swp) == 4);
+
+  /* Every entry is cleared: a second call is a no-op and the pages fault */
+  assert(mm64_release_frames(&mm, &mram, &swp, &rs) == 0);
+  assert(rs.ram_frames == 0 && rs.swap_frames == 0);
+  assert(count_free_frames(&mram) == 8);
+  assert(count_free_frames(&swp) == 4);
+  assert(mm64_translate(&mm, 0, 1, &paddr) == MM64_ERR_UNMAPPED);
+  assert(mm64_translate(&mm, PAGING64_PAGESZ, 1, &paddr) == MM64_ERR_UNMAPPED);
+
+  /* The tables are still there until mm64_free_tables */
+  mm64_get_tbl_stats(&mm, &st);
+  assert(st.tables[0] == 1 && st.tables[4] == 1);
+  mm64_free_tables(&mm);
+  mm64_get_tbl_stats(&mm, &st);
+  assert(st.bytes == 0);
+
+  /* Bad arguments */
+  assert(mm64_release_frames(NULL, &mram, &swp, &rs) == -1);
+  assert(mm64_release_frames(&mm, NULL, &swp, &rs) == -1);
+  assert(mm64_release_frames(&mm, &mram, &swp, NULL) == 0); /* no tree: nothing to do */
+
+  teardown_fixture(&mm, &mram);
+  {
+    struct framephy_struct *fp = swp.free_fp_list;
+    while (fp != NULL)
+    {
+      struct framephy_struct *next = fp->fp_next;
+      free(fp);
+      fp = next;
+    }
+    free(swp.storage);
+  }
+  printf("test_release_frames: OK\n");
+}
+
+/* A swapped page with no swap device to return it to: the RAM frames are
+ * still given back and the failure is reported */
+static void test_release_frames_no_swap_device(void)
+{
+  struct pcb_t proc; struct krnl_t krnl; struct mm_struct mm; struct memphy_struct mram;
+  struct mm64_release_stats rs;
+
+  setup_fixture(&proc, &krnl, &mm, &mram, 4);
+  assert(vm_map_ram(&proc, 0, 0, 0, 2, NULL) == 0);
+  assert(pte_set_swap(&proc, 1, 0, 3) == 0); /* page 1: swapped, its RAM frame is not returned here */
+
+  assert(mm64_release_frames(&mm, &mram, NULL, &rs) == -1);
+  assert(rs.ram_frames == 1 && rs.swap_frames == 0);
+
+  teardown_fixture(&mm, &mram);
+  printf("test_release_frames_no_swap_device: OK\n");
+}
 
 int main(void)
 {
+  test_memphy_frame_ownership();
+  test_find_victim_single_page();
+  test_process_memory_cleanup();
+  test_fifo_swap_and_pagein();
   test_address_decompose();
   test_canonical_and_user_kernel();
   test_translate_unmapped_and_demand_alloc();
@@ -441,6 +996,12 @@ int main(void)
   test_tbl_stats_and_free();
   test_alloc_pages_range_rollback();
   test_inc_vma_limit();
+  test_kmalloc_contiguous_frames();
+  test_pg_getval_setval_and_region_io();
+  test_release_frames();
+  test_release_frames_no_swap_device();
+  test_copy_user_kernel();
+  test_dma_memcpy();
 
   printf("ALL test_mm64 TESTS PASSED\n");
   return 0;

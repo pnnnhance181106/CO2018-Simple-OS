@@ -17,6 +17,8 @@
 #include "syscall.h"
 #include "libmem.h"
 #include "dma.h"
+#include "sysbus.h"
+#include <limits.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -24,6 +26,8 @@
 
 static pthread_mutex_t mmvm_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t kmm_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t pager_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t dma_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /*enlist_vm_freerg_list - add new rg to freerg_list
  *@mm: memory region
@@ -32,12 +36,16 @@ static pthread_mutex_t kmm_lock = PTHREAD_MUTEX_INITIALIZER;
  */
 int enlist_vm_freerg_list(struct mm_struct *mm, struct vm_rg_struct *rg_elmt)
 {
-  if (mm == NULL || mm->mmap == NULL || rg_elmt == NULL ||
-      rg_elmt->rg_start >= rg_elmt->rg_end)
+  if (mm == NULL || rg_elmt == NULL || rg_elmt->rg_start >= rg_elmt->rg_end)
     return -1;
 
-  rg_elmt->rg_next = mm->mmap->vm_freerg_list;
-  mm->mmap->vm_freerg_list = rg_elmt;
+  /* Return the region to the free list of its owning VMA. */
+  struct vm_area_struct *vma = get_vma_by_num(mm, rg_elmt->vmaid);
+  if (vma == NULL)
+    return -1;
+
+  rg_elmt->rg_next = vma->vm_freerg_list;
+  vma->vm_freerg_list = rg_elmt;
 
   return 0;
 }
@@ -85,8 +93,10 @@ int __alloc(struct pcb_t *caller, int vmaid, int rgid, addr_t size, addr_t *allo
     return -1;
   }
 
+  /* Preserve the owning VMA for later access and free validation. */
   if (get_free_vmrg_area(caller, vmaid, size, &rgnode) == 0)
   {
+    symrg->vmaid = vmaid;
     symrg->rg_start = rgnode.rg_start;
     symrg->rg_end = rgnode.rg_end;
     symrg->rg_next = NULL;
@@ -97,13 +107,9 @@ int __alloc(struct pcb_t *caller, int vmaid, int rgid, addr_t size, addr_t *allo
     return 0;
   }
 
-  /* TODO get_free_vmrg_area FAILED handle the region management (Fig.6)*/
-
   addr_t old_sbrk = cur_vma->sbrk;
 
-  /* TODO INCREASE THE LIMIT
-   * SYSCALL 1 sys_memmap
-   */
+  /* No reusable range fits: extend the VMA through the memory syscall. */
   struct sc_regs regs = {0};
   regs.a1 = SYSMEM_INC_OP;
   regs.a2 = vmaid;
@@ -114,6 +120,7 @@ int __alloc(struct pcb_t *caller, int vmaid, int rgid, addr_t size, addr_t *allo
     return -1;
   }
 
+  symrg->vmaid = vmaid;
   symrg->rg_start = old_sbrk;
   symrg->rg_end = old_sbrk + size;
   symrg->rg_next = NULL;
@@ -140,7 +147,8 @@ int __free(struct pcb_t *caller, int vmaid, int rgid)
   pthread_mutex_lock(&mmvm_lock);
 
   struct vm_rg_struct *rgnode = get_symrg_byid(caller->mm, rgid);
-  if (rgnode == NULL)
+  struct vm_area_struct *vma = get_vma_by_num(caller->mm, vmaid);
+  if (rgnode == NULL || vma == NULL || rgnode->vmaid != vmaid)
   {
     pthread_mutex_unlock(&mmvm_lock);
     return -1;
@@ -159,7 +167,7 @@ int __free(struct pcb_t *caller, int vmaid, int rgid)
     return -1;
   }
 
-  freerg_node->vmaid = vmaid;
+  freerg_node->vmaid = rgnode->vmaid;
   freerg_node->rg_start = rgnode->rg_start;
   freerg_node->rg_end = rgnode->rg_end;
   freerg_node->rg_next = NULL;
@@ -191,7 +199,6 @@ int liballoc(struct pcb_t *proc, addr_t size, uint32_t reg_index)
     return -1;
   }
 #ifdef IODUMP
-  /* TODO dump IO content (if needed) */
 #ifdef PAGETBL_DUMP
   print_pgtbl(proc, 0, -1); // print max TBL
 #endif
@@ -214,9 +221,7 @@ int libfree(struct pcb_t *proc, uint32_t reg_index)
   {
     return -1;
   }
-printf("%s:%d\n",__func__,__LINE__);
 #ifdef IODUMP
-  /* TODO dump IO content (if needed) */
 #ifdef PAGETBL_DUMP
   print_pgtbl(proc, 0, -1); // print max TBL
 #endif
@@ -231,54 +236,236 @@ printf("%s:%d\n",__func__,__LINE__);
  *@caller: caller
  *
  */
-int pg_getpage(struct mm_struct *mm, int pgn, int *fpn, struct pcb_t *caller)
+static int enqueue_resident_page(struct mm_struct *mm, addr_t pgn)
 {
+  struct pgn_t *node;
+  struct pgn_t *current;
 
-  uint64_t pte = pte_get_entry(caller->mm, pgn, caller);
+  if (mm == NULL)
+    return -1;
 
-  if (!PAGING_PAGE_PRESENT(pte))
-  { /* Page is not online, make it actively living */
-    addr_t vicpgn;
-    addr_t vicpte;
-    addr_t vicfpn, swpfpn;
-    struct sc_regs regs;
+  for (current = mm->fifo_pgn; current != NULL; current = current->pg_next)
+    if (current->pgn == pgn)
+      return 0;
 
-    /* TODO Initialize the target frame storing our variable */
-//  addr_t tgtfpn 
+  node = malloc(sizeof(*node));
+  if (node == NULL)
+    return -1;
+  node->pgn = pgn;
+  node->pg_next = mm->fifo_pgn;
+  mm->fifo_pgn = node;
+  return 0;
+}
 
-    /* TODO: Play with your paging theory here */
-    /* Find victim page */
-    if (find_victim_page(caller->mm, &vicpgn) == -1)
+#ifdef MM64
+static struct memphy_struct *get_swap_device(struct krnl_t *krnl, uint32_t swpid)
+{
+  if (krnl == NULL || swpid >= PAGING_MAX_MMSWP)
+    return NULL;
+  if (krnl->mswp != NULL)
+    return krnl->mswp[swpid];
+  if (swpid == krnl->active_mswp_id)
+    return krnl->active_mswp;
+  return NULL;
+}
+
+static int get_active_swap_type(struct krnl_t *krnl, uint32_t *swpid)
+{
+  uint32_t i;
+
+  if (krnl == NULL || krnl->active_mswp == NULL || swpid == NULL)
+    return -1;
+  if (krnl->mswp == NULL)
+  {
+    if (krnl->active_mswp_id >= PAGING_MAX_MMSWP)
+      return -1;
+    *swpid = krnl->active_mswp_id;
+    return 0;
+  }
+  for (i = 0; i < PAGING_MAX_MMSWP; i++)
+  {
+    if (krnl->mswp[i] == krnl->active_mswp)
     {
+      *swpid = i;
+      return 0;
+    }
+  }
+  return -1;
+}
+
+static int swap_out_one_locked(struct pcb_t *caller)
+{
+  struct mm_struct *mm;
+  struct memphy_struct *mram, *mswp;
+  uint32_t swpid;
+  addr_t pgn;
+
+  if (caller == NULL || caller->mm == NULL || caller->krnl == NULL ||
+      caller->krnl->mram == NULL || get_active_swap_type(caller->krnl, &swpid) != 0)
+    return -1;
+  mm = caller->mm;
+  mram = caller->krnl->mram;
+  mswp = caller->krnl->active_mswp;
+
+  while (find_victim_page(mm, &pgn) == 0)
+  {
+    uint64_t pte = pte_get_entry(mm, pgn, caller);
+    addr_t fpn, swpfpn;
+
+    if (!PTE64_IS_PRESENT(pte))
+      continue;
+
+    fpn = PTE64_GETVAL(pte, PAGING64_PTE_FPN_MASK,
+                       PAGING_PTE_FPN_LOBIT);
+    if (!MEMPHY_frame_owned(mram, fpn, mm))
+      continue;
+    if (MEMPHY_get_freefp_owned(mswp, &swpfpn, mm) != 0)
+    {
+      if (enqueue_resident_page(mm, pgn) != 0)
+        fprintf(stderr, "[ERROR] swap-out: unable to requeue victim page\n");
       return -1;
     }
 
-    /* Get free frame in MEMSWP */
-    if (MEMPHY_get_freefp(caller->krnl->active_mswp, &swpfpn) == -1)
+    if (swpfpn > (PAGING64_PTE_SWPOFF_MASK >>
+                  PAGING_PTE_SWPOFF_LOBIT) ||
+        __swap_cp_page(mram, fpn, mswp, swpfpn) != 0 ||
+        pte_set_swap(caller, pgn, (int)swpid, swpfpn) != 0)
     {
+      if (MEMPHY_put_freefp(mswp, swpfpn) != 0)
+        fprintf(stderr, "[ERROR] swap-out: failed to return swap frame\n");
+      if (enqueue_resident_page(mm, pgn) != 0)
+        fprintf(stderr, "[ERROR] swap-out: unable to requeue victim page\n");
       return -1;
     }
 
-    /* TODO: Implement swap frame from MEMRAM to MEMSWP and vice versa*/
+    if (MEMPHY_put_freefp(mram, fpn) != 0)
+    {
+      if (pte_set_fpn(mm, pgn, fpn, caller) != 0)
+        fprintf(stderr, "[ERROR] swap-out: failed to restore victim PTE\n");
+      if (MEMPHY_put_freefp(mswp, swpfpn) != 0)
+        fprintf(stderr, "[ERROR] swap-out: failed to return swap frame\n");
+      if (enqueue_resident_page(mm, pgn) != 0)
+        fprintf(stderr, "[ERROR] swap-out: unable to requeue victim page\n");
+      return -1;
+    }
+    return 0;
+  }
+  return -1;
+}
 
-    /* TODO copy victim frame to swap 
-     * SWP(vicfpn <--> swpfpn)
-     * SYSCALL 1 sys_memmap
-     */
+int paging64_swap_out_one(struct pcb_t *caller)
+{
+  int ret;
 
+  pthread_mutex_lock(&pager_lock);
+  ret = swap_out_one_locked(caller);
+  pthread_mutex_unlock(&pager_lock);
+  return ret;
+}
 
-    /* Update page table */
-    //pte_set_swap(...);
+static int swap_in_page_locked(struct mm_struct *mm, addr_t pgn,
+                               uint64_t pte, addr_t *fpn,
+                               struct pcb_t *caller)
+{
+  struct memphy_struct *mram, *mswp;
+  struct pgn_t *node;
+  uint32_t swpid;
+  addr_t swpoff, new_fpn;
 
-    /* Update its online status of the target page */
-    //pte_set_fpn(...);
+  swpid = (uint32_t)PTE64_GETVAL(pte, PAGING64_PTE_SWPTYP_MASK,
+                                 PAGING_PTE_SWPTYP_LOBIT);
+  swpoff = PTE64_GETVAL(pte, PAGING64_PTE_SWPOFF_MASK,
+                        PAGING_PTE_SWPOFF_LOBIT);
+  mswp = get_swap_device(caller->krnl, swpid);
+  mram = caller->krnl->mram;
+  if (mswp == NULL || mram == NULL ||
+      !MEMPHY_frame_owned(mswp, swpoff, mm))
+    return -1;
 
-    enlist_pgn_node(&caller->mm->fifo_pgn, pgn);
+  node = malloc(sizeof(*node));
+  if (node == NULL)
+    return -1;
+  node->pgn = pgn;
+
+  if (MEMPHY_get_freefp_range_owned(mram, 1, PAGING64_PTE_FPN_MAX,
+                                    &new_fpn, mm) != 0)
+  {
+    if (swap_out_one_locked(caller) != 0 ||
+        MEMPHY_get_freefp_range_owned(mram, 1, PAGING64_PTE_FPN_MAX,
+                                      &new_fpn, mm) != 0)
+    {
+      free(node);
+      return -1;
+    }
   }
 
-  *fpn = PAGING_FPN(pte_get_entry(caller->mm,pgn, caller));
+  if (__swap_cp_page(mswp, swpoff, mram, new_fpn) != 0 ||
+      pte_set_fpn(mm, pgn, new_fpn, caller) != 0)
+  {
+    if (MEMPHY_put_freefp(mram, new_fpn) != 0)
+      fprintf(stderr, "[ERROR] swap-in: failed to return RAM frame\n");
+    free(node);
+    return -1;
+  }
+
+  if (MEMPHY_put_freefp(mswp, swpoff) != 0)
+  {
+    if (pte_set_swap(caller, pgn, (int)swpid, swpoff) != 0)
+      fprintf(stderr, "[ERROR] swap-in: failed to restore swapped PTE\n");
+    if (MEMPHY_put_freefp(mram, new_fpn) != 0)
+      fprintf(stderr, "[ERROR] swap-in: failed to return RAM frame\n");
+    free(node);
+    return -1;
+  }
+
+  node->pg_next = mm->fifo_pgn;
+  mm->fifo_pgn = node;
+  *fpn = new_fpn;
+  return 0;
+}
+#endif
+
+static int pg_getpage_locked(struct mm_struct *mm, addr_t pgn, addr_t *fpn,
+                             struct pcb_t *caller)
+{
+  if (mm == NULL || caller == NULL || caller->mm == NULL || fpn == NULL)
+    return -1;
+
+#ifdef MM64
+  if (caller->krnl == NULL)
+    return -1;
+  uint64_t pte = pte_get_entry(mm, pgn, caller);
+  if (PTE64_IS_PRESENT(pte))
+  {
+    *fpn = PTE64_GETVAL(pte, PAGING64_PTE_FPN_MASK,
+                        PAGING_PTE_FPN_LOBIT);
+    return 0;
+  }
+  if (PTE64_IS_SWAPPED(pte) &&
+      swap_in_page_locked(mm, pgn, pte, fpn, caller) == 0)
+    return 0;
+  /* Never treat an absent page as frame 0; that would corrupt unrelated data. */
+  else
+    return -1;
+#else
+  uint32_t pte = pte_get_entry(mm, pgn, caller);
+  if (!PAGING_PAGE_PRESENT(pte))
+    return -1;
+  *fpn = PAGING_FPN(pte);
+#endif
 
   return 0;
+}
+
+int pg_getpage(struct mm_struct *mm, addr_t pgn, addr_t *fpn,
+               struct pcb_t *caller)
+{
+  int ret;
+
+  pthread_mutex_lock(&pager_lock);
+  ret = pg_getpage_locked(mm, pgn, fpn, caller);
+  pthread_mutex_unlock(&pager_lock);
+  return ret;
 }
 
 /*pg_getval - read value at given offset
@@ -287,22 +474,44 @@ int pg_getpage(struct mm_struct *mm, int pgn, int *fpn, struct pcb_t *caller)
  *@value: value
  *
  */
-int pg_getval(struct mm_struct *mm, int addr, BYTE *data, struct pcb_t *caller)
+int pg_getval(struct mm_struct *mm, addr_t addr, BYTE *data, struct pcb_t *caller)
 {
-  int pgn = PAGING_PGN(addr);
-//int off = ...
-  int fpn;
+  addr_t pgn;
+  addr_t off;
+  addr_t fpn;
+  addr_t phyaddr;
 
+  if (mm == NULL || caller == NULL || caller->krnl == NULL ||
+      caller->krnl->mram == NULL || data == NULL)
+    return -1;
+
+#ifdef MM64
+  pgn = PAGING64_PGN(addr);
+  off = PAGING64_ADDR_OFFST(addr);
+  pthread_mutex_lock(&pager_lock);
+  if (pg_getpage_locked(mm, pgn, &fpn, caller) != 0 ||
+      fpn > ((addr_t)-1 - off) / PAGING64_PAGESZ)
+  {
+    pthread_mutex_unlock(&pager_lock);
+    return -1;
+  }
+  phyaddr = fpn * PAGING64_PAGESZ + off;
+  if (MEMPHY_read(caller->krnl->mram, phyaddr, data) != 0)
+  {
+    pthread_mutex_unlock(&pager_lock);
+    return -1;
+  }
+  pthread_mutex_unlock(&pager_lock);
+  return 0;
+#else
+  pgn = PAGING_PGN(addr);
+  off = PAGING_OFFST(addr);
   if (pg_getpage(mm, pgn, &fpn, caller) != 0)
     return -1; /* invalid page access */
-
-//int phyaddr = ...
-
-  /* TODO 
-   *  MEMPHY_read(caller->krnl->mram, phyaddr, data);
-   *  MEMPHY READ 
-   *  SYSCALL 17 sys_memmap with SYSMEM_IO_READ
-   */
+  phyaddr = fpn * PAGING_PAGESZ + off;
+#endif
+  if (MEMPHY_read(caller->krnl->mram, phyaddr, data) != 0)
+    return -1;
 
   return 0;
 }
@@ -313,25 +522,113 @@ int pg_getval(struct mm_struct *mm, int addr, BYTE *data, struct pcb_t *caller)
  *@value: value
  *
  */
-int pg_setval(struct mm_struct *mm, int addr, BYTE value, struct pcb_t *caller)
+int pg_setval(struct mm_struct *mm, addr_t addr, BYTE value, struct pcb_t *caller)
 {
-  int pgn = PAGING_PGN(addr);
-//int off = ...
-  int fpn;
+  addr_t pgn;
+  addr_t off;
+  addr_t fpn;
+  addr_t phyaddr;
 
-  /* Get the page to MEMRAM, swap from MEMSWAP if needed */
+  if (mm == NULL || caller == NULL || caller->krnl == NULL ||
+      caller->krnl->mram == NULL)
+    return -1;
+
+#ifdef MM64
+  pgn = PAGING64_PGN(addr);
+  off = PAGING64_ADDR_OFFST(addr);
+  pthread_mutex_lock(&pager_lock);
+  if (pg_getpage_locked(mm, pgn, &fpn, caller) != 0 ||
+      fpn > ((addr_t)-1 - off) / PAGING64_PAGESZ)
+  {
+    pthread_mutex_unlock(&pager_lock);
+    return -1;
+  }
+  phyaddr = fpn * PAGING64_PAGESZ + off;
+  if (MEMPHY_write(caller->krnl->mram, phyaddr, value) != 0)
+  {
+    pthread_mutex_unlock(&pager_lock);
+    return -1;
+  }
+  pthread_mutex_unlock(&pager_lock);
+  return 0;
+#else
+  pgn = PAGING_PGN(addr);
+  off = PAGING_OFFST(addr);
   if (pg_getpage(mm, pgn, &fpn, caller) != 0)
     return -1; /* invalid page access */
+  phyaddr = fpn * PAGING_PAGESZ + off;
+#endif
 
-
-  /* TODO 
-   *  MEMPHY_write(caller->krnl->mram, phyaddr, value);
-   *  MEMPHY WRITE with SYSMEM_IO_WRITE 
-   * SYSCALL 17 sys_memmap
-   */
+  if (MEMPHY_write(caller->krnl->mram, phyaddr, value) != 0)
+    return -1;
 
   return 0;
 }
+
+static int get_region_address(struct mm_struct *mm, int vmaid, int rgid,
+                              addr_t offset, addr_t *addr, int kernel_region)
+{
+  struct vm_rg_struct *region;
+  struct vm_area_struct *vma;
+
+  if (mm == NULL || addr == NULL)
+    return -1;
+
+  region = get_symrg_byid(mm, rgid);
+  vma = get_vma_by_num(mm, vmaid);
+  if (region == NULL || vma == NULL || region->vmaid != vmaid ||
+      region->rg_start >= region->rg_end ||
+      region->rg_start < vma->vm_start || region->rg_end > vma->vm_end ||
+      offset >= region->rg_end - region->rg_start)
+    return -1;
+
+#ifdef MM64
+  if (kernel_region)
+  {
+    if (!paging64_is_kernel_addr(region->rg_start) ||
+        !paging64_is_kernel_addr(region->rg_end - 1))
+      return -1;
+  }
+  else if (!paging64_is_user_addr(region->rg_start) ||
+           !paging64_is_user_addr(region->rg_end - 1))
+    return -1;
+#else
+  (void)kernel_region;
+#endif
+
+  *addr = region->rg_start + offset;
+  return 0;
+}
+
+static int get_user_region_address(struct pcb_t *caller, int vmaid, int rgid,
+                                   addr_t offset, addr_t *addr)
+{
+  if (caller == NULL)
+    return -1;
+  return get_region_address(caller->mm, vmaid, rgid, offset, addr, 0);
+}
+
+static int validate_region_span(struct mm_struct *mm, int vmaid, int rgid,
+                                addr_t offset, addr_t size, int kernel_region)
+{
+  struct vm_rg_struct *region = get_symrg_byid(mm, rgid);
+  addr_t first_addr, last_addr;
+
+  if (size == 0)
+    return region != NULL ? 0 : -1;
+  if (region == NULL || region->rg_start >= region->rg_end ||
+      offset > region->rg_end - region->rg_start ||
+      size > region->rg_end - region->rg_start - offset)
+    return -1;
+
+  return get_region_address(mm, vmaid, rgid, offset, &first_addr,
+                            kernel_region) == 0 &&
+                 get_region_address(mm, vmaid, rgid, offset + size - 1,
+                                    &last_addr, kernel_region) == 0
+             ? 0
+             : -1;
+}
+
 
 /*__read - read value in region memory
  *@caller: caller
@@ -343,15 +640,20 @@ int pg_setval(struct mm_struct *mm, int addr, BYTE value, struct pcb_t *caller)
  */
 int __read(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE *data)
 {
-  struct vm_rg_struct *currg = get_symrg_byid(caller->mm, rgid);
+  addr_t addr;
+  if (caller == NULL || caller->mm == NULL || data == NULL)
+    return -1;
 
-//struct vm_area_struct *cur_vma = get_vma_by_num(caller->krnl->mm, vmaid);
+  pthread_mutex_lock(&mmvm_lock);
+  if (get_user_region_address(caller, vmaid, rgid, offset, &addr) != 0)
+  {
+    pthread_mutex_unlock(&mmvm_lock);
+    return -1;
+  }
 
-  /* TODO Invalid memory identify */
-
-  pg_getval(caller->krnl->mm, currg->rg_start + offset, data, caller);
-
-  return 0;
+  int ret = pg_getval(caller->mm, addr, data, caller);
+  pthread_mutex_unlock(&mmvm_lock);
+  return ret;
 }
 
 /*libread - PAGING-based read a region memory */
@@ -362,12 +664,15 @@ int libread(
     uint32_t* destination)
 {
   BYTE data;
-printf("%s:%d\n",__func__,__LINE__);
-  int val = __read(proc, 0, source, offset, &data);
+  if (destination == NULL)
+    return -1;
 
+  int val = __read(proc, 0, source, offset, &data);
+  if (val != 0)
+    return val;
+  /* Leave the destination untouched when the region read fails. */
   *destination = data;
 #ifdef IODUMP
-  /* TODO dump IO content (if needed) */
 #ifdef PAGETBL_DUMP
   print_pgtbl(proc, 0, -1); // print max TBL
 #endif
@@ -386,21 +691,21 @@ printf("%s:%d\n",__func__,__LINE__);
  */
 int __write(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE value)
 {
+  addr_t addr;
+  if (caller == NULL || caller->mm == NULL)
+    return -1;
+
   pthread_mutex_lock(&mmvm_lock);
-  struct vm_rg_struct *currg = get_symrg_byid(caller->krnl->mm, rgid);
-
-  struct vm_area_struct *cur_vma = get_vma_by_num(caller->krnl->mm, vmaid);
-
-  if (currg == NULL || cur_vma == NULL) /* Invalid memory identify */
+  if (get_user_region_address(caller, vmaid, rgid, offset, &addr) != 0)
   {
     pthread_mutex_unlock(&mmvm_lock);
     return -1;
   }
 
-  pg_setval(caller->krnl->mm, currg->rg_start + offset, value, caller);
+  int ret = pg_setval(caller->mm, addr, value, caller);
 
   pthread_mutex_unlock(&mmvm_lock);
-  return 0;
+  return ret;
 }
 
 /*libwrite - PAGING-based write a region memory */
@@ -411,12 +716,9 @@ int libwrite(
     addr_t offset)
 {
   int val = __write(proc, 0, destination, offset, data);
-  if (val == -1)
-  {
-    return -1;
-  }
+  if (val != 0)
+    return val;
 #ifdef IODUMP
-  /* TODO dump IO content (if needed) */
 #ifdef PAGETBL_DUMP
   print_pgtbl(proc, 0, -1); // print max TBL
 #endif
@@ -434,18 +736,12 @@ int libwrite(
 
 int libkmem_malloc(struct pcb_t * caller, uint32_t size, uint32_t reg_index)
 {
-  /* 
-   * TODO: provide OS level management
-   *       and forward the request to helper
-   */
-//addr_t  addr;
-//int val = ...
+  addr_t alloc_addr;
 
-  /* 
-   * TODO: provide OS kmem allocation validation
-   */
+  if (reg_index >= PAGING_MAX_SYMTBL_SZ)
+    return -1;
 
-  return 0;
+  return __kmalloc(caller, 0, (int)reg_index, size, &alloc_addr) == 0 ? 0 : -1;
 }
 
 
@@ -458,15 +754,104 @@ int libkmem_malloc(struct pcb_t * caller, uint32_t size, uint32_t reg_index)
  */
 addr_t __kmalloc(struct pcb_t *caller, int vmaid, int rgid, addr_t size, addr_t *alloc_addr)
 {
-  /* TODO: provide OS kernel memory allocation
-   *       update krnl_pgd for OS kernel level management */
+#ifndef MM64
+  (void)vmaid;
+  if (alloc_addr != NULL)
+    *alloc_addr = 0;
+  (void)caller;
+  (void)rgid;
+  (void)size;
+  return (addr_t)-1;
+#else
+  struct mm_struct *kmem;
+  struct vm_area_struct *vma;
+  struct vm_rg_struct *symrg;
+  addr_t page_size = PAGING64_PAGESZ;
+  addr_t aligned_size, start, end, frame_start;
+  addr_t page_count, pgit;
 
-  //struct krnl_t *krnl = caller->krnl;
-  //krnl->symrgtbl...
-  //krnl->krnl_pgd ...
+  if (alloc_addr != NULL)
+    *alloc_addr = 0;
+  if (caller == NULL || caller->krnl == NULL || caller->krnl->mm == NULL ||
+      caller->krnl->mram == NULL || alloc_addr == NULL || size == 0 ||
+      rgid < 0 || rgid >= PAGING_MAX_SYMTBL_SZ || vmaid < 0)
+    return (addr_t)-1;
 
+  if (size > (addr_t)-1 - (page_size - 1))
+    return (addr_t)-1;
+  aligned_size = ((size + page_size - 1) / page_size) * page_size;
+  page_count = aligned_size / page_size;
+  if (page_count == 0 || page_count > (addr_t)INT_MAX)
+    return (addr_t)-1;
+
+  pthread_mutex_lock(&kmm_lock);
+  kmem = caller->krnl->mm;
+  vma = get_vma_by_num(kmem, vmaid);
+  symrg = get_symrg_byid(kmem, rgid);
+  if (vma == NULL || symrg == NULL || symrg->rg_start < symrg->rg_end)
+    goto fail;
+
+  start = vma->sbrk;
+  if (start == 0)
+    start = (addr_t)KERNEL_BASE_ADDR;
+  if (!paging64_is_kernel_addr(start) || start % page_size != 0 ||
+      aligned_size > (addr_t)-1 - start)
+    goto fail;
+  end = start + aligned_size;
+  if (!paging64_is_kernel_addr(end - 1) || size > (addr_t)-1 - start)
+    goto fail;
+
+  for (pgit = 0; pgit < page_count; pgit++)
+  {
+    uint64_t *pte = mm64_get_pte(kmem, PAGING64_PGN(start) + pgit, 1);
+    if (pte == NULL || *pte != 0)
+      goto fail;
+  }
+
+  if (MEMPHY_get_freefp_range_owned(caller->krnl->mram, (int)page_count,
+                                    PAGING64_PTE_FPN_MAX, &frame_start,
+                                    kmem) != 0)
+    goto fail;
+
+  for (pgit = 0; pgit < page_count; pgit++)
+  {
+    if (pte_set_fpn(kmem, PAGING64_PGN(start) + pgit,
+                    frame_start + pgit, caller) != 0)
+    {
+      addr_t rollback;
+      int rollback_ok = 1;
+      for (rollback = 0; rollback < pgit; rollback++)
+      {
+        if (pte_set_entry(kmem, PAGING64_PGN(start) + rollback, 0, caller) != 0)
+        {
+          rollback_ok = 0;
+          fprintf(stderr, "[ERROR] __kmalloc: failed to clear a partial mapping\n");
+        }
+      }
+      if (rollback_ok &&
+          MEMPHY_put_freefp_range(caller->krnl->mram, frame_start,
+                                  (int)page_count) != 0)
+        fprintf(stderr, "[ERROR] __kmalloc: failed to return frames after mapping failure\n");
+      goto fail;
+    }
+  }
+
+  symrg->vmaid = vmaid;
+  symrg->rg_start = start;
+  symrg->rg_end = start + size;
+  symrg->rg_next = NULL;
+  if (vma->vm_start == 0)
+    vma->vm_start = start;
+  vma->sbrk = end;
+  vma->vm_end = end;
+  *alloc_addr = start;
+  pthread_mutex_unlock(&kmm_lock);
   return 0;
 
+fail:
+  pthread_mutex_unlock(&kmm_lock);
+  return (addr_t)-1;
+#endif
 }
 
 
@@ -480,46 +865,140 @@ addr_t __kmalloc(struct pcb_t *caller, int vmaid, int rgid, addr_t size, addr_t 
  */
 int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t offset, uint32_t size)
 {
-  /* TODO: provide DMA mempy */
+  uint64_t stride, bank_size;
+  BYTE *bank_src, *bank_dst;
+  uint32_t i;
+  int valid, created_bank = 0, ret = -1;
 
-  //struct krnl_t *krnl = caller->krnl;
+  if (caller == NULL || caller->krnl == NULL || caller->mm == NULL ||
+      caller->krnl->mm == NULL || src >= PAGING_MAX_SYMTBL_SZ ||
+      dst >= PAGING_MAX_SYMTBL_SZ ||
+      (size != 0 && offset > UINT32_MAX - (size - 1)) ||
+      size > UINT32_MAX - 3U)
+    return -1;
+  if (size == 0)
+    return 0;
 
-  /*
-   *  TODO: provide asynchronous dma memcpy
-   *        handling the dma_done_callback
-   */
-  //do_dma(caller, (uint64_t) src, (uint64_t) dst, (uint64_t) size);
-  //krnl->...
-  //krnl->...
+  pthread_mutex_lock(&mmvm_lock);
+  pthread_mutex_lock(&kmm_lock);
+  valid = validate_region_span(caller->mm, 0, (int)src, offset, size, 0) == 0 &&
+          validate_region_span(caller->krnl->mm, 0, (int)dst, offset, size,
+                               1) == 0;
+  pthread_mutex_unlock(&kmm_lock);
+  pthread_mutex_unlock(&mmvm_lock);
+  if (!valid)
+    return -1;
 
-  return 0;
+  stride = ((uint64_t)size + 3U) & ~UINT64_C(3);
+  if (stride > (uint64_t)SIZE_MAX / 2)
+    return -1;
+  bank_size = stride * 2;
+
+  pthread_mutex_lock(&dma_lock);
+  if (!memory_bank_is_available())
+  {
+    if (memory_bank_init((size_t)bank_size) != 0)
+      goto done;
+    created_bank = 1;
+  }
+  if (memory_bank_get_size() < bank_size)
+    goto done;
+
+  bank_src = (BYTE *)memory_bank_get_ptr(0);
+  bank_dst = (BYTE *)memory_bank_get_ptr(stride);
+  if (bank_src == NULL || bank_dst == NULL)
+    goto done;
+  memset(bank_src, 0, (size_t)bank_size);
+
+  for (i = 0; i < size; i++)
+  {
+    if (__read_user_mem(caller, 0, (int)src, (addr_t)offset + i,
+                        &bank_src[i]) != 0)
+      goto done;
+  }
+
+  if (do_dma(caller, 0, stride, size) != 0)
+    goto done;
+
+  for (i = 0; i < size; i++)
+  {
+    if (__write_kernel_mem(caller, 0, (int)dst, (addr_t)offset + i,
+                           bank_dst[i]) != 0)
+      goto done;
+  }
+  ret = 0;
+
+done:
+  if (created_bank)
+    memory_bank_cleanup();
+  pthread_mutex_unlock(&dma_lock);
+  return ret;
 }
 
 
 int libkmem_copy_from_user(struct pcb_t *caller, uint32_t source, uint32_t destination, uint32_t offset, uint32_t size)
 {
-  /* TODO: provide OS level management kmem
-   */
-  /*
-   * TODO: Map kernel address range
-   */
-  //__read_user_mem(...)
-  //__write_kernel_mem(...);
+  uint32_t i;
+  int valid;
+  if (caller == NULL || caller->krnl == NULL || caller->mm == NULL ||
+      caller->krnl->mm == NULL ||
+      source >= PAGING_MAX_SYMTBL_SZ ||
+      destination >= PAGING_MAX_SYMTBL_SZ ||
+      (size != 0 && offset > UINT32_MAX - (size - 1)))
+    return -1;
+  pthread_mutex_lock(&mmvm_lock);
+  pthread_mutex_lock(&kmm_lock);
+  valid = validate_region_span(caller->mm, 0, (int)source, offset, size, 0) == 0 &&
+          validate_region_span(caller->krnl->mm, 0, (int)destination, offset,
+                               size, 1) == 0;
+  pthread_mutex_unlock(&kmm_lock);
+  pthread_mutex_unlock(&mmvm_lock);
+  if (!valid)
+    return -1;
 
+  for (i = 0; i < size; i++)
+  {
+    BYTE value;
+    addr_t current_offset = (addr_t)offset + i;
+    if (__read_user_mem(caller, 0, (int)source, current_offset, &value) != 0 ||
+        __write_kernel_mem(caller, 0, (int)destination, current_offset,
+                           value) != 0)
+      return -1;
+  }
   return 0;
 }
 
 int libkmem_copy_to_user(struct pcb_t *caller, uint32_t source, uint32_t destination, uint32_t offset, uint32_t size)
 {
-  /* TODO: provide OS level management kmem
-   */
-  /*
-   * TODO: Map kernel address range
-   */
-  //__read_kernel_mem(...)
-  //__write_user_mem(...);
+  uint32_t i;
+  int valid;
+  if (caller == NULL || caller->krnl == NULL || caller->mm == NULL ||
+      caller->krnl->mm == NULL ||
+      source >= PAGING_MAX_SYMTBL_SZ ||
+      destination >= PAGING_MAX_SYMTBL_SZ ||
+      (size != 0 && offset > UINT32_MAX - (size - 1)))
+    return -1;
+  pthread_mutex_lock(&mmvm_lock);
+  pthread_mutex_lock(&kmm_lock);
+  valid = validate_region_span(caller->krnl->mm, 0, (int)source, offset, size,
+                               1) == 0 &&
+          validate_region_span(caller->mm, 0, (int)destination, offset, size,
+                               0) == 0;
+  pthread_mutex_unlock(&kmm_lock);
+  pthread_mutex_unlock(&mmvm_lock);
+  if (!valid)
+    return -1;
 
-  return 1;
+  for (i = 0; i < size; i++)
+  {
+    BYTE value;
+    addr_t current_offset = (addr_t)offset + i;
+    if (__read_kernel_mem(caller, 0, (int)source, current_offset, &value) != 0 ||
+        __write_user_mem(caller, 0, (int)destination, current_offset,
+                         value) != 0)
+      return -1;
+  }
+  return 0;
 }
 
 
@@ -532,10 +1011,23 @@ int libkmem_copy_to_user(struct pcb_t *caller, uint32_t source, uint32_t destina
  */
 int __read_kernel_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE *data)
 {
-  /* TODO: provide OS memory operator for kernel memory region */
-  //krnl->krnl_pgd ... or krnl->pgd ... based on kmem implementation strategy
+  addr_t addr;
+  struct mm_struct *kmem;
 
-  return 0;
+  if (caller == NULL || caller->krnl == NULL || caller->krnl->mm == NULL ||
+      data == NULL)
+    return -1;
+
+  kmem = caller->krnl->mm;
+  pthread_mutex_lock(&kmm_lock);
+  if (get_region_address(kmem, vmaid, rgid, offset, &addr, 1) != 0)
+  {
+    pthread_mutex_unlock(&kmm_lock);
+    return -1;
+  }
+  int ret = pg_getval(kmem, addr, data, caller);
+  pthread_mutex_unlock(&kmm_lock);
+  return ret;
 }
 
 /*__write_kernel_mem - write a kernel region memory
@@ -547,10 +1039,22 @@ int __read_kernel_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, 
  */
 int __write_kernel_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE value)
 {
-  /* TODO: provide OS memory operator for kernel memory region */
-  //krnl->krnl_pgd ... or krnl->pgd ... based on kmem implementation strategy
+  addr_t addr;
+  struct mm_struct *kmem;
 
-  return 0;
+  if (caller == NULL || caller->krnl == NULL || caller->krnl->mm == NULL)
+    return -1;
+
+  kmem = caller->krnl->mm;
+  pthread_mutex_lock(&kmm_lock);
+  if (get_region_address(kmem, vmaid, rgid, offset, &addr, 1) != 0)
+  {
+    pthread_mutex_unlock(&kmm_lock);
+    return -1;
+  }
+  int ret = pg_setval(kmem, addr, value, caller);
+  pthread_mutex_unlock(&kmm_lock);
+  return ret;
 }
 
 /*__read_user_mem - read value in user region memory
@@ -562,10 +1066,7 @@ int __write_kernel_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset,
  */
 int __read_user_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE *data)
 {
-  /* TODO: provide OS level management user memory access */
-  //krnl->pgd ... or krnl->krnl_pgd  ... based on kmem implementation strategy
-
-   return 0;
+  return __read(caller, vmaid, rgid, offset, data);
 }
 
 
@@ -578,42 +1079,87 @@ int __read_user_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BY
  */
 int __write_user_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE value)
 {
-  /* TODO: provide OS level management user memory access */
-  //krnl->pgd ... or krnl->krnl_pgd  ... based on kmem implementation strategy
-
-  return 0;
+  return __write(caller, vmaid, rgid, offset, value);
 }
 
 
-/*free_pcb_memphy - collect all memphy of pcb
- *@caller: caller
- *@vmaid: ID vm area to alloc memory region
- *@incpgnum: number of page
+/*free_pcb_memph - release a process' physical frames and MM state
+ *@caller: process whose memory is being released
  */
 int free_pcb_memph(struct pcb_t *caller)
 {
+  struct mm_struct *mm;
+  struct vm_area_struct *vma;
+  struct pgn_t *pgn;
+  int ret = 0;
+
+  if (caller == NULL || caller->mm == NULL)
+    return -1;
+
   pthread_mutex_lock(&mmvm_lock);
-  int pagenum, fpn;
-  uint32_t pte;
-
-  for (pagenum = 0; pagenum < PAGING_MAX_PGN; pagenum++)
+  pthread_mutex_lock(&pager_lock);
+  mm = caller->mm;
+  if (caller->krnl == NULL)
+    ret = -1;
+  else
   {
-    pte = caller->mm->pgd[pagenum];
+    if (caller->krnl->mram != NULL &&
+        MEMPHY_release_owner(caller->krnl->mram, mm) < 0)
+      ret = -1;
 
-    if (PAGING_PAGE_PRESENT(pte))
+    if (caller->krnl->mswp != NULL)
     {
-      fpn = PAGING_FPN(pte);
-      MEMPHY_put_freefp(caller->krnl->mram, fpn);
+      int i;
+      int active_seen = 0;
+      for (i = 0; i < PAGING_MAX_MMSWP; i++)
+      {
+        if (caller->krnl->mswp[i] == caller->krnl->active_mswp)
+          active_seen = 1;
+        if (caller->krnl->mswp[i] != NULL &&
+            MEMPHY_release_owner(caller->krnl->mswp[i], mm) < 0)
+          ret = -1;
+      }
+      if (!active_seen && caller->krnl->active_mswp != NULL &&
+          MEMPHY_release_owner(caller->krnl->active_mswp, mm) < 0)
+        ret = -1;
     }
-    else
-    {
-      fpn = PAGING_SWP(pte);
-      MEMPHY_put_freefp(caller->krnl->active_mswp, fpn);
-    }
+    else if (caller->krnl->active_mswp != NULL &&
+             MEMPHY_release_owner(caller->krnl->active_mswp, mm) < 0)
+      ret = -1;
   }
 
+#ifdef MM64
+  mm64_free_tables(mm);
+#endif
+
+  pgn = mm->fifo_pgn;
+  while (pgn != NULL)
+  {
+    struct pgn_t *next = pgn->pg_next;
+    free(pgn);
+    pgn = next;
+  }
+  mm->fifo_pgn = NULL;
+
+  vma = mm->mmap;
+  while (vma != NULL)
+  {
+    struct vm_area_struct *next_vma = vma->vm_next;
+    struct vm_rg_struct *rg = vma->vm_freerg_list;
+    while (rg != NULL)
+    {
+      struct vm_rg_struct *next_rg = rg->rg_next;
+      free(rg);
+      rg = next_rg;
+    }
+    free(vma);
+    vma = next_vma;
+  }
+  mm->mmap = NULL;
+
+  pthread_mutex_unlock(&pager_lock);
   pthread_mutex_unlock(&mmvm_lock);
-  return 0;
+  return ret;
 }
 
 
@@ -624,22 +1170,23 @@ int free_pcb_memph(struct pcb_t *caller)
  */
 int find_victim_page(struct mm_struct *mm, addr_t *retpgn)
 {
-  struct pgn_t *pg = mm->fifo_pgn;
-
-  /* TODO: Implement the theorical mechanism to find the victim page */
-  if (!pg)
-  {
-    return -1;
-  }
+  struct pgn_t *pg;
   struct pgn_t *prev = NULL;
+
+  if (mm == NULL || retpgn == NULL || mm->fifo_pgn == NULL)
+    return -1;
+
+  pg = mm->fifo_pgn;
   while (pg->pg_next)
   {
     prev = pg;
     pg = pg->pg_next;
   }
   *retpgn = pg->pgn;
-  prev->pg_next = NULL;
-
+  if (prev == NULL)
+    mm->fifo_pgn = NULL;
+  else
+    prev->pg_next = NULL;
   free(pg);
 
   return 0;

@@ -29,7 +29,28 @@ typedef struct {
 // Array of memory banks
 static memory_bank_t_struct g_banks[MAX_MEMORY_BANKS] = {0};
 static int g_bank_count = 0;
+/* Physical RAM attached from Simple OS */
+static uint8_t *g_os_ram = NULL;
+static size_t g_os_ram_size = 0;
 
+/* Attach Simple OS physical RAM to DMA system bus */
+int sysbus_attach_ram(void *storage, size_t size_bytes)
+{
+    if (storage == NULL || size_bytes == 0)
+        return -1;
+
+    g_os_ram = (uint8_t *)storage;
+    g_os_ram_size = size_bytes;
+
+    return 0;
+}
+
+/* Detach RAM without releasing Memory module's storage */
+void sysbus_detach_ram(void)
+{
+    g_os_ram = NULL;
+    g_os_ram_size = 0;
+}
 // Initialize a memory bank with given size in bytes
 memory_bank_t memory_bank_init(size_t size_bytes) {
     // Find first free slot
@@ -94,12 +115,23 @@ int memory_bank_is_available(void) {
 }
 
 // Get pointer to locate data at offset
+
 void* memory_bank_get_ptr(uint64_t offset) {
-    if (offset >= g_banks[0].size) {
-        return NULL;
+
+    /* Simple OS: access physical RAM */
+    if (g_os_ram != NULL) {
+        if (offset >= g_os_ram_size)
+            return NULL;
+
+        return g_os_ram + (size_t)offset;
     }
 
-    return g_banks[0].data + offset;
+    /* Original DMA testbench: access Memory Bank */
+    if (!g_banks[0].initialized || g_banks[0].data == NULL ||
+        offset >= g_banks[0].size)
+        return NULL;
+
+    return g_banks[0].data + (size_t)offset;
 }
 
 // Get bank size in bytes
@@ -111,11 +143,31 @@ size_t memory_bank_get_size() {
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* Check whether a 4-byte DMA access is within memory bounds */
+static int sysbus_valid_4bytes(long long offset)
+{
+    if (offset < 0)
+        return 0;
 
+    size_t size = 0;
+
+    if (g_os_ram != NULL)
+        size = g_os_ram_size;
+    else if (g_banks[0].initialized)
+        size = g_banks[0].size;
+
+    uint64_t addr = (uint64_t)offset;
+
+    return addr <= size && 4 <= size - addr;
+}
 /**
  * DPI Callback: Called from RTL when DMA read access
  */
 int dpi_bank_read32_legacy(long long offset) {
+    if (!sysbus_valid_4bytes(offset)) {
+     fprintf(stderr, "[DMA] Invalid read address: %lld\n", offset);
+    return 0;
+    }
     uint8_t data[4] = {0};
 
     void* src = memory_bank_get_ptr((size_t)offset);
@@ -133,6 +185,10 @@ int dpi_bank_read32_legacy(long long offset) {
  * DPI Callback: Called from RTL when DMA write access
  */
 int dpi_bank_write32_legacy(long long offset, int value) {
+    if (!sysbus_valid_4bytes(offset)) {
+    fprintf(stderr, "[DMA] Invalid write address: %lld\n", offset);
+    return -1;
+    }
     void* dst = memory_bank_get_ptr((size_t)offset);
     //printf("MEM WRITE RESULT: Address=%p, Write data=%x, Write rc=0, Readback=%x, Match=1\n",
     //        (void*)((size_t)offset), *(unsigned int*)&value, *(unsigned int*)&value);

@@ -22,6 +22,7 @@ static struct queue_t running_list;
 #ifdef MLQ_SCHED
 static struct queue_t mlq_ready_queue[MAX_PRIO];
 static int slot[MAX_PRIO];
+static int curr_prio = 0; 
 #endif
 
 int queue_empty(void) {
@@ -37,7 +38,7 @@ int queue_empty(void) {
 void init_scheduler(void) {
 #ifdef MLQ_SCHED
     int i ;
-
+	curr_prio = 0;
 	for (i = 0; i < MAX_PRIO; i ++) {
 		mlq_ready_queue[i].size = 0;
 		slot[i] = MAX_PRIO - i; 
@@ -56,31 +57,47 @@ void init_scheduler(void) {
  *  We implement stateful here using transition technique
  *  State representation   prio = 0 .. MAX_PRIO, curr_slot = 0..(MAX_PRIO - prio)
  */
-struct pcb_t * get_mlq_proc(void) {
-	struct pcb_t * proc = NULL;
+struct pcb_t *get_mlq_proc(void)
+{
+        struct pcb_t *proc = NULL;
 
-	pthread_mutex_lock(&queue_lock);
-	/*TODO: get a process from PRIORITY [ready_queue].
-	 *      It worth to protect by a mechanism.
-	 * */
+        pthread_mutex_lock(&queue_lock);
+		
+        for (int checked = 0; checked < 2 * MAX_PRIO; checked++) {
+                if (!empty(&mlq_ready_queue[curr_prio]) &&
+                    slot[curr_prio] > 0) {
+                        proc = dequeue(&mlq_ready_queue[curr_prio]);
 
-	if (proc != NULL)
-		enqueue(&running_list, proc);
-	return proc;	
+                        if (proc != NULL) {
+                                slot[curr_prio]--;
+                                enqueue(&running_list, proc);
+                        }
+                        break;
+                }
+
+                curr_prio++;
+
+                if (curr_prio == MAX_PRIO) {
+                        curr_prio = 0;
+                        for (int i = 0; i < MAX_PRIO; i++)
+                                slot[i] = MAX_PRIO - i;
+                }
+        }
+
+        pthread_mutex_unlock(&queue_lock);
+        return proc;
 }
 
+//nhan con tro pcb cua proc vua het time slice, dua lai vao ready queue
 void put_mlq_proc(struct pcb_t * proc) {
-	proc->krnl->ready_queue = &ready_queue;
-	proc->krnl->mlq_ready_queue = mlq_ready_queue;
-	proc->krnl->running_list = &running_list;
-
-	/* TODO: put running proc to running_list 
-	 *       It worth to protect by a mechanism.
-	 * 
-	 */
-
+	
+	proc->krnl->ready_queue = &ready_queue; //truy cap truong ready queue cua kernel
+	proc->krnl->mlq_ready_queue = mlq_ready_queue; //truy cap hang doi uu tien
+	proc->krnl->running_list = &running_list; //truy cap cac proc dang chay
+	
 	pthread_mutex_lock(&queue_lock);
-	enqueue(&mlq_ready_queue[proc->prio], proc);
+	purgequeue(&running_list, proc); //xoa proc dang chay khoi running_list
+	enqueue(&mlq_ready_queue[proc->prio], proc); //them lai proc vao hang doi tuong ung voi muc uu tien cua no
 	pthread_mutex_unlock(&queue_lock);
 }
 
@@ -89,11 +106,6 @@ void add_mlq_proc(struct pcb_t * proc) {
 	proc->krnl->mlq_ready_queue = mlq_ready_queue;
 	proc->krnl->running_list = &running_list;
 
-	/* TODO: put running proc to running_list
-	 *       It worth to protect by a mechanism.
-	 * 
-	 */
-       
 	pthread_mutex_lock(&queue_lock);
 	enqueue(&mlq_ready_queue[proc->prio], proc);
 	pthread_mutex_unlock(&queue_lock);	

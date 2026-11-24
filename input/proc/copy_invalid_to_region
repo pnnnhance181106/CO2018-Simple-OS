@@ -1,0 +1,4 @@
+1 3
+alloc 4 1
+kmalloc 4 2
+copy_to_user 2 9 0 4

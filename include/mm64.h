@@ -169,7 +169,7 @@ struct mm64_acc_stats {
 	uint64_t faults;       /* translations that failed */
 };
 
-/* Frames given back by mm64_release_frames */
+/* Frames given back by mm64_release_frames (NOT USED, see above) */
 struct mm64_release_stats {
 	uint64_t ram_frames;  /* frames of present pages, returned to RAM */
 	uint64_t swap_frames; /* frames of swapped pages, returned to swap */
@@ -180,6 +180,7 @@ extern "C" {
 #endif
 
 /* Implemented in mm64.c */
+/* NOT USED: replaced by free_pcb_memph() + MEMPHY_release_owner(); kept for reference */
 int mm64_release_frames(struct mm_struct *mm, struct memphy_struct *mram,
                         struct memphy_struct *swp, struct mm64_release_stats *out);
 int mm64_translate(struct mm_struct *mm, uint64_t vaddr, int user_mode, uint64_t *paddr);

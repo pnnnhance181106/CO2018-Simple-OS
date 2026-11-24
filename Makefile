@@ -147,7 +147,8 @@ clean:
 .PHONY: test-mm64
 test-mm64: $(OBJ)
 	$(CC) $(INC) -std=gnu11 -g -DMM64 -ffunction-sections -fdata-sections \
-		src/mm64.c src/mm-vm.c src/mm-memphy.c src/libmem.c src/sysbus.c tests/test_mm64.c \
+		src/mm64.c src/mm-vm.c src/mm-memphy.c src/libmem.c src/sysbus.c \
+		tests/dma_stub.c tests/test_mm64.c \
 		-Wl,--gc-sections $(LIB) \
 		-o $(OBJ)/test_mm64
 	./$(OBJ)/test_mm64

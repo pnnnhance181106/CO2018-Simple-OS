@@ -439,6 +439,11 @@ static int release_table(uint64_t *table, int lvl, struct memphy_struct *mram,
 }
 
 /*
+ * NOTE: NOT USED any more. Kept only for reference / its unit tests.
+ * Process teardown now goes through free_pcb_memph() (libmem.c), which gives
+ * the frames back with MEMPHY_release_owner() and then calls
+ * mm64_free_tables(). Do not call this from new code.
+ *
  * mm64_release_frames - return every frame an address space still owns
  * @mm   : address space
  * @mram : RAM device that gets the frames of present pages

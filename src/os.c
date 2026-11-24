@@ -214,13 +214,20 @@ static void * cpu_routine(void * args) {
 			/* The porcess has finish it job */
 			printf("\tCPU %d: Processed %2d has finished\n",
 				id ,proc->pid);
-			pthread_mutex_lock(&lifecycle_lock);
+    if (free_pcb_memph(proc) != 0)
+{
+    fprintf(stderr,
+            "[ERROR] Failed to release memory for process %u\n",
+            proc->pid);
+}
 
-             live_processes--;
+     pthread_mutex_lock(&lifecycle_lock);
 
-             pthread_mutex_unlock(&lifecycle_lock);
+     live_processes--;
 
-             free(proc);
+      pthread_mutex_unlock(&lifecycle_lock);
+
+      free(proc);
 			proc = get_proc();
 			time_left = 0;
 		}else if (time_left == 0) {
@@ -637,7 +644,7 @@ int main(int argc, char * argv[]) {
 
 	struct memphy_struct mram;
 	struct memphy_struct mswp[PAGING_MAX_MMSWP];
-
+    struct memphy_struct *mswp_ptrs[PAGING_MAX_MMSWP];
 	/* Create MEM RAM */
     if (init_memphy(&mram, memramsz, rdmflag) != 0) {
     fprintf(stderr, "Failed to initialize main RAM\n");
@@ -652,15 +659,17 @@ int main(int argc, char * argv[]) {
 
         /* Create all MEM SWAP */ 
 	int sit;
-	for(sit = 0; sit < PAGING_MAX_MMSWP; sit++)
-	       init_memphy(&mswp[sit], memswpsz[sit], rdmflag);
-
+for (sit = 0; sit < PAGING_MAX_MMSWP; sit++)
+{
+    init_memphy(&mswp[sit], memswpsz[sit], rdmflag);
+    mswp_ptrs[sit] = &mswp[sit];
+}
 	/* In Paging mode, it needs passing the system mem to each PCB through loader*/
 	struct mmpaging_ld_args *mm_ld_args = (struct mmpaging_ld_args*)malloc(sizeof(struct mmpaging_ld_args));
 
 	mm_ld_args->timer_id = ld_event;
 	mm_ld_args->mram = (struct memphy_struct *) &mram;
-	mm_ld_args->mswp = (struct memphy_struct**) &mswp;
+	mm_ld_args->mswp = mswp_ptrs;
 	mm_ld_args->active_mswp = (struct memphy_struct *) &mswp[0];
         mm_ld_args->active_mswp_id = 0;
 

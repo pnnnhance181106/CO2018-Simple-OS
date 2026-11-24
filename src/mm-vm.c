@@ -43,8 +43,20 @@ struct vm_area_struct *get_vma_by_num(struct mm_struct *mm, int vmaid)
 
 int __mm_swap_page(struct pcb_t *caller, addr_t vicfpn , addr_t swpfpn)
 {
-    __swap_cp_page(caller->krnl->mram, vicfpn, caller->krnl->active_mswp, swpfpn);
-    return 0;
+    struct memphy_struct *mram;
+    struct memphy_struct *mswp;
+
+    if (caller == NULL || caller->mm == NULL || caller->krnl == NULL)
+      return -1;
+
+    mram = caller->krnl->mram;
+    mswp = caller->krnl->active_mswp;
+    if (mram == NULL || mswp == NULL ||
+        !MEMPHY_frame_owned(mram, vicfpn, caller->mm) ||
+        !MEMPHY_frame_owned(mswp, swpfpn, caller->mm))
+      return -1;
+
+    return __swap_cp_page(mram, vicfpn, mswp, swpfpn);
 }
 
 /*get_vm_area_node_at_brk - get the requested region at the current break

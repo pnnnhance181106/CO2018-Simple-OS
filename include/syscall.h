@@ -41,3 +41,13 @@ int libsyscall(struct pcb_t*, uint32_t, arg_t, arg_t, arg_t);
 int _syscall(struct krnl_t*, uint32_t, uint32_t, struct sc_regs*);
 int __sys_ni_syscall(struct krnl_t*, struct sc_regs*);
 
+
+/* Synchronized PID registry */
+int syscall_register_process(struct pcb_t *proc);
+int syscall_unregister_process(struct pcb_t *proc);
+
+void syscall_pid_lock(void);
+void syscall_pid_unlock(void);
+
+struct pcb_t *syscall_find_process_locked(
+    struct krnl_t *krnl, uint32_t pid);

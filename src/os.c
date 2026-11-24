@@ -27,6 +27,7 @@
 #include "sysbus.h"
 #include "dpi_rtl.h"
 #include "dma.h"
+#include "syscall.h"
 
 static int time_slot;
 static int num_cpus;
@@ -214,6 +215,11 @@ static void * cpu_routine(void * args) {
 			/* The porcess has finish it job */
 			printf("\tCPU %d: Processed %2d has finished\n",
 				id ,proc->pid);
+    if (syscall_unregister_process(proc) != 0) {
+        fprintf(stderr, "[ERROR] Cannot unregister PID %u\n", proc->pid);
+        exit(EXIT_FAILURE);
+    }
+
     if (free_pcb_memph(proc) != 0)
 {
     fprintf(stderr,
@@ -540,6 +546,11 @@ static void * ld_routine(void * args) {
 #endif
 		printf("\tLoaded a process at %s, PID: %d PRIO: %ld\n",
 			ld_processes.path[i], proc->pid, ld_processes.prio[i]);
+		    if (syscall_register_process(proc) != 0) {
+		        fprintf(stderr, "[ERROR] Cannot register PID %u\n", proc->pid);
+		        exit(EXIT_FAILURE);
+		    }
+
 		    pthread_mutex_lock(&lifecycle_lock);
             live_processes++;
             pthread_mutex_unlock(&lifecycle_lock);

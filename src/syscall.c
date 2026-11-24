@@ -10,6 +10,8 @@
 
 #include "syscall.h"
 #include "common.h"
+#include <errno.h>
+#include <stddef.h>
 
 #define __SYSCALL(nr, sym) extern int __##sym(struct krnl_t*, uint32_t,struct sc_regs*);
 #include "syscalltbl.lst"
@@ -28,16 +30,17 @@ const int syscall_table_size = sizeof(sys_call_table)/sizeof(char*);
 
 int __sys_ni_syscall(struct krnl_t *krnl, struct sc_regs *regs)
 {
-   /*
-    * DUMMY systemcall
-    */
-
-   return 0;
+    (void)krnl;
+    (void)regs;
+    return -ENOSYS;
 }
 
 #define __SYSCALL(nr, sym) case nr: return __##sym(krnl,pid,regs);
 int _syscall(struct krnl_t *krnl, uint32_t pid, uint32_t nr, struct sc_regs* regs)
 {
+    if (krnl == NULL || regs == NULL)
+        return -EINVAL;
+
 	switch (nr) {
 	#include "syscalltbl.lst"
 	default: return __sys_ni_syscall(krnl, regs);

@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 
 #include "sysbus.h"
 #include "dpi_rtl.h"
@@ -33,6 +34,7 @@ static int time_slot;
 static int num_cpus;
 static int done = 0;
 static struct krnl_t os;
+static atomic_int instruction_failed = ATOMIC_VAR_INIT(0);
 static pthread_mutex_t lifecycle_lock =
     PTHREAD_MUTEX_INITIALIZER;
 
@@ -276,6 +278,7 @@ static void * cpu_routine(void * args) {
 
     if (dma_resume_failed)
 {
+    atomic_store(&instruction_failed, 1);
     fprintf(stderr, "CPU %d: DMA failed for process %u\n",
             id, proc->pid);
 
@@ -283,7 +286,15 @@ static void * cpu_routine(void * args) {
     next_slot(timer_id);
     continue;
 }
-        run(proc);
+        unsigned int executed_pc = proc->pc;
+        int run_result = run(proc);
+
+        if (run_result < 0) {
+            fprintf(stderr,
+                    "[ERROR] CPU %d PID %u instruction %u status %d\n",
+                    id, proc->pid, executed_pc, run_result);
+            atomic_store(&instruction_failed, 1);
+        }
 
 /* Check if the process submitted an asynchronous DMA request */
     int dma_wait = 0;
@@ -309,6 +320,7 @@ static void * cpu_routine(void * args) {
 
     if (dma_failed)
 {
+    atomic_store(&instruction_failed, 1);
     fprintf(stderr, "CPU %d: DMA failed for process %u\n",
             id, proc->pid);
     proc->pc = proc->code->size;
@@ -730,7 +742,7 @@ if (dma_queue_init(&dma_queue) != 0) {
 	/* Stop timer */
 	stop_timer();
 
-	return 0;
+	return atomic_load(&instruction_failed) ? EXIT_FAILURE : EXIT_SUCCESS;
 
 }
 

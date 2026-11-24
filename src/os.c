@@ -215,6 +215,7 @@ static void * cpu_routine(void * args) {
 			/* The porcess has finish it job */
 			printf("\tCPU %d: Processed %2d has finished\n",
 				id ,proc->pid);
+    remove_proc(proc);
     if (syscall_unregister_process(proc) != 0) {
         fprintf(stderr, "[ERROR] Cannot unregister PID %u\n", proc->pid);
         exit(EXIT_FAILURE);
@@ -293,6 +294,7 @@ static void * cpu_routine(void * args) {
     if (proc->dma_state == DMA_PROC_SUBMITTED)
 {
     /* DMA is still running: yield the CPU */
+    remove_proc(proc);
     proc->dma_state = DMA_PROC_WAITING;
     dma_wait = 1;
 }

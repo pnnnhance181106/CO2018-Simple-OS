@@ -101,6 +101,56 @@ int __swap_cp_page(struct memphy_struct *src, addr_t srcfpn,
   return -1;
 }
 
+int MEMPHY_frame_owned(struct memphy_struct *mp, addr_t fpn,
+                       struct mm_struct *owner)
+{
+  (void)mp;
+  (void)fpn;
+  (void)owner;
+  return 0;
+}
+
+int MEMPHY_get_freefp_owned(struct memphy_struct *mp, addr_t *fpn,
+                            struct mm_struct *owner)
+{
+  (void)mp;
+  (void)fpn;
+  (void)owner;
+  return -1;
+}
+
+int MEMPHY_get_freefp_range_owned(struct memphy_struct *mp, int page_count,
+                                  addr_t max_fpn, addr_t *first_fpn,
+                                  struct mm_struct *owner)
+{
+  (void)mp;
+  (void)page_count;
+  (void)max_fpn;
+  (void)first_fpn;
+  (void)owner;
+  return -1;
+}
+
+int pte_set_swap(struct pcb_t *caller, addr_t pgn,
+                 int swptyp, addr_t swpoff)
+{
+  (void)caller;
+  (void)pgn;
+  (void)swptyp;
+  (void)swpoff;
+  return -1;
+}
+
+int pte_set_fpn(struct mm_struct *mm, addr_t pgn,
+                addr_t fpn, struct pcb_t *caller)
+{
+  (void)mm;
+  (void)pgn;
+  (void)fpn;
+  (void)caller;
+  return -1;
+}
+
 static void init_fixture(struct mm_struct *mm, struct vm_area_struct *vma,
                          struct pcb_t *caller)
 {
@@ -395,6 +445,7 @@ static void test_alloc_growth_updates_symbol_after_syscall(void)
   running.size = 1;
   mlq_ready[0].proc[0] = &decoy;
   mlq_ready[0].size = 1;
+  assert(syscall_register_process(&caller) == 0);
 
   mapping_result = (addr_t)-1;
   assert(__alloc(&caller, 0, 5, 3000, &address) == -1);
@@ -411,6 +462,7 @@ static void test_alloc_growth_updates_symbol_after_syscall(void)
   assert(mapped_start == 0);
   assert(mapped_pages == (int)(expected_vm_end / TEST_PAGE_SIZE));
   assert(decoy_vma.sbrk == 0 && decoy_vma.vm_end == 0);
+  assert(syscall_unregister_process(&caller) == 0);
 }
 
 int main(void)

@@ -23,15 +23,18 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 
 #include "sysbus.h"
 #include "dpi_rtl.h"
 #include "dma.h"
+#include "syscall.h"
 
 static int time_slot;
 static int num_cpus;
 static int done = 0;
 static struct krnl_t os;
+static atomic_int instruction_failed = ATOMIC_VAR_INIT(0);
 static pthread_mutex_t lifecycle_lock =
     PTHREAD_MUTEX_INITIALIZER;
 
@@ -214,13 +217,26 @@ static void * cpu_routine(void * args) {
 			/* The porcess has finish it job */
 			printf("\tCPU %d: Processed %2d has finished\n",
 				id ,proc->pid);
-			pthread_mutex_lock(&lifecycle_lock);
+    remove_proc(proc);
+    if (syscall_unregister_process(proc) != 0) {
+        fprintf(stderr, "[ERROR] Cannot unregister PID %u\n", proc->pid);
+        exit(EXIT_FAILURE);
+    }
 
-             live_processes--;
+    if (free_pcb_memph(proc) != 0)
+{
+    fprintf(stderr,
+            "[ERROR] Failed to release memory for process %u\n",
+            proc->pid);
+}
 
-             pthread_mutex_unlock(&lifecycle_lock);
+     pthread_mutex_lock(&lifecycle_lock);
 
-             free(proc);
+     live_processes--;
+
+      pthread_mutex_unlock(&lifecycle_lock);
+
+      free(proc);
 			proc = get_proc();
 			time_left = 0;
 		}else if (time_left == 0) {
@@ -262,6 +278,7 @@ static void * cpu_routine(void * args) {
 
     if (dma_resume_failed)
 {
+    atomic_store(&instruction_failed, 1);
     fprintf(stderr, "CPU %d: DMA failed for process %u\n",
             id, proc->pid);
 
@@ -269,7 +286,15 @@ static void * cpu_routine(void * args) {
     next_slot(timer_id);
     continue;
 }
-        run(proc);
+        unsigned int executed_pc = proc->pc;
+        int run_result = run(proc);
+
+        if (run_result < 0) {
+            fprintf(stderr,
+                    "[ERROR] CPU %d PID %u instruction %u status %d\n",
+                    id, proc->pid, executed_pc, run_result);
+            atomic_store(&instruction_failed, 1);
+        }
 
 /* Check if the process submitted an asynchronous DMA request */
     int dma_wait = 0;
@@ -280,6 +305,7 @@ static void * cpu_routine(void * args) {
     if (proc->dma_state == DMA_PROC_SUBMITTED)
 {
     /* DMA is still running: yield the CPU */
+    remove_proc(proc);
     proc->dma_state = DMA_PROC_WAITING;
     dma_wait = 1;
 }
@@ -294,6 +320,7 @@ static void * cpu_routine(void * args) {
 
     if (dma_failed)
 {
+    atomic_store(&instruction_failed, 1);
     fprintf(stderr, "CPU %d: DMA failed for process %u\n",
             id, proc->pid);
     proc->pc = proc->code->size;
@@ -533,6 +560,11 @@ static void * ld_routine(void * args) {
 #endif
 		printf("\tLoaded a process at %s, PID: %d PRIO: %ld\n",
 			ld_processes.path[i], proc->pid, ld_processes.prio[i]);
+		    if (syscall_register_process(proc) != 0) {
+		        fprintf(stderr, "[ERROR] Cannot register PID %u\n", proc->pid);
+		        exit(EXIT_FAILURE);
+		    }
+
 		    pthread_mutex_lock(&lifecycle_lock);
             live_processes++;
             pthread_mutex_unlock(&lifecycle_lock);
@@ -637,7 +669,7 @@ int main(int argc, char * argv[]) {
 
 	struct memphy_struct mram;
 	struct memphy_struct mswp[PAGING_MAX_MMSWP];
-
+    struct memphy_struct *mswp_ptrs[PAGING_MAX_MMSWP];
 	/* Create MEM RAM */
     if (init_memphy(&mram, memramsz, rdmflag) != 0) {
     fprintf(stderr, "Failed to initialize main RAM\n");
@@ -652,15 +684,17 @@ int main(int argc, char * argv[]) {
 
         /* Create all MEM SWAP */ 
 	int sit;
-	for(sit = 0; sit < PAGING_MAX_MMSWP; sit++)
-	       init_memphy(&mswp[sit], memswpsz[sit], rdmflag);
-
+for (sit = 0; sit < PAGING_MAX_MMSWP; sit++)
+{
+    init_memphy(&mswp[sit], memswpsz[sit], rdmflag);
+    mswp_ptrs[sit] = &mswp[sit];
+}
 	/* In Paging mode, it needs passing the system mem to each PCB through loader*/
 	struct mmpaging_ld_args *mm_ld_args = (struct mmpaging_ld_args*)malloc(sizeof(struct mmpaging_ld_args));
 
 	mm_ld_args->timer_id = ld_event;
 	mm_ld_args->mram = (struct memphy_struct *) &mram;
-	mm_ld_args->mswp = (struct memphy_struct**) &mswp;
+	mm_ld_args->mswp = mswp_ptrs;
 	mm_ld_args->active_mswp = (struct memphy_struct *) &mswp[0];
         mm_ld_args->active_mswp_id = 0;
 
@@ -708,7 +742,7 @@ if (dma_queue_init(&dma_queue) != 0) {
 	/* Stop timer */
 	stop_timer();
 
-	return 0;
+	return atomic_load(&instruction_failed) ? EXIT_FAILURE : EXIT_SUCCESS;
 
 }
 

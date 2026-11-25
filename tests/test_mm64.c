@@ -10,6 +10,7 @@
 #include "common.h"
 #include "libmem.h"
 #include "syscall.h"
+#include "dma.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -23,6 +24,28 @@ int _syscall(struct krnl_t *krnl, uint32_t pid, uint32_t syscall_num,
   (void)syscall_num;
   (void)regs;
   return -1;
+}
+
+#define DMA_TEST_MAX_SEGMENTS 4
+static struct pcb_t *submitted_dma_caller;
+static struct dma_segment_t submitted_dma_segments[DMA_TEST_MAX_SEGMENTS];
+static size_t submitted_dma_count;
+static unsigned int submitted_dma_calls;
+
+/* Capture the async submission boundary without running the OS worker. */
+int dma_submit_segments(struct pcb_t *caller,
+                        const struct dma_segment_t *segments,
+                        size_t count)
+{
+  if (caller == NULL || segments == NULL || count == 0 ||
+      count > DMA_TEST_MAX_SEGMENTS)
+    return -1;
+
+  submitted_dma_caller = caller;
+  submitted_dma_count = count;
+  submitted_dma_calls++;
+  memcpy(submitted_dma_segments, segments, count * sizeof(*segments));
+  return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -84,10 +107,9 @@ static void teardown_fixture(struct mm_struct *mm, struct memphy_struct *mram)
     struct framephy_struct *used = mram->used_fp_list;
     while (used != NULL)
     {
-      struct framephy_struct *next = used->fp_next;
-      MEMPHY_put_freefp(mram, used->fpn);
-      free(used);
-      used = next;
+      addr_t fpn = used->fpn;
+      used = used->fp_next;
+      MEMPHY_put_freefp(mram, fpn);
     }
     mram->used_fp_list = NULL;
   }
@@ -639,6 +661,87 @@ static void test_copy_from_user(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* DMA translation and asynchronous request submission                */
+/* ------------------------------------------------------------------ */
+
+static void test_dma_memcpy_async_submission(void)
+{
+  struct pcb_t proc;
+  struct krnl_t krnl;
+  struct mm_struct user_mm, kernel_mm;
+  struct memphy_struct mram;
+  struct vm_rg_struct *dst_rg;
+  const addr_t src_start = 0x3ffc;
+  const addr_t src_size = 8;
+  const BYTE sentinel = 0xee;
+  uint64_t expected_src0, expected_src1;
+  uint64_t expected_dst0, expected_dst1;
+  BYTE value;
+
+  setup_fixture(&proc, &krnl, &user_mm, &mram, 8);
+  assert(init_mm(&kernel_mm, &proc) == 0);
+  krnl.mm = &kernel_mm;
+
+  assert(pte_set_fpn(&user_mm, PAGING64_PGN(0x3000), 6, &proc) == 0);
+  assert(pte_set_fpn(&user_mm, PAGING64_PGN(0x4000), 7, &proc) == 0);
+  user_mm.mmap->vm_start = 0x3000;
+  user_mm.mmap->vm_end = 0x5000;
+  user_mm.mmap->sbrk = 0x5000;
+  user_mm.symrgtbl[1].vmaid = 0;
+  user_mm.symrgtbl[1].rg_start = src_start;
+  user_mm.symrgtbl[1].rg_end = src_start + src_size;
+
+  assert(libkmem_malloc(&proc, (uint32_t)src_size, 2) == 0);
+  dst_rg = get_symrg_byid(&kernel_mm, 2);
+  assert(dst_rg != NULL);
+
+  assert(mm64_translate(&user_mm, src_start, 1, &expected_src0) == 0);
+  assert(mm64_translate(&user_mm, src_start + 4, 1, &expected_src1) == 0);
+  assert(mm64_translate(&kernel_mm, dst_rg->rg_start, 0,
+                        &expected_dst0) == 0);
+  assert(mm64_translate(&kernel_mm, dst_rg->rg_start + 4, 0,
+                        &expected_dst1) == 0);
+
+  for (uint32_t i = 0; i < src_size; i++)
+  {
+    assert(pg_setval(&user_mm, src_start + i, (BYTE)(0x20 + i), &proc) == 0);
+    assert(pg_setval(&kernel_mm, dst_rg->rg_start + i, sentinel, &proc) == 0);
+  }
+
+  submitted_dma_caller = NULL;
+  submitted_dma_count = 0;
+  submitted_dma_calls = 0;
+  assert(libmem_dma_memcpy(&proc, 1, 2, 0, (uint32_t)src_size) == 0);
+  assert(submitted_dma_calls == 1);
+  assert(submitted_dma_caller == &proc);
+  assert(submitted_dma_count == 2);
+  assert(submitted_dma_segments[0].source == expected_src0);
+  assert(submitted_dma_segments[0].destination == expected_dst0);
+  assert(submitted_dma_segments[0].length == 4);
+  assert(submitted_dma_segments[1].source == expected_src1);
+  assert(submitted_dma_segments[1].destination == expected_dst1);
+  assert(submitted_dma_segments[1].length == 4);
+
+  /* Submission must not synchronously modify the destination region. */
+  for (uint32_t i = 0; i < src_size; i++)
+  {
+    assert(pg_getval(&kernel_mm, dst_rg->rg_start + i, &value, &proc) == 0);
+    assert(value == sentinel);
+  }
+
+  /* A 5-byte request ends in a non-word-sized DMA segment and is rejected. */
+  assert(libmem_dma_memcpy(&proc, 1, 2, 0, 5) == -1);
+  assert(submitted_dma_calls == 1);
+
+  mm64_free_tables(&kernel_mm);
+  free(kernel_mm.mmap->vm_freerg_list);
+  free(kernel_mm.mmap);
+  teardown_fixture(&user_mm, &mram);
+
+  printf("test_dma_memcpy_async_submission: OK\n");
+}
+
+/* ------------------------------------------------------------------ */
 
 int main(void)
 {
@@ -654,6 +757,7 @@ int main(void)
   test_kmalloc_contiguous_frames();
   test_pg_getval_setval_and_region_io();
   test_copy_from_user();
+  test_dma_memcpy_async_submission();
 
   printf("ALL test_mm64 TESTS PASSED\n");
   return 0;

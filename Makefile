@@ -205,3 +205,13 @@ test-syscall-style:
 	  clang-format --style=GNU "$$file" | cmp -s "$$file" - || { echo "GNU style FAIL: $$file"; exit 1; }; \
 	  echo "GNU style PASS: $$file"; \
 	done
+
+.PHONY: test-memmap-real
+test-memmap-real: $(OBJ)
+	$(CC) $(INC) -std=gnu11 -g -DMM64 -ffunction-sections -fdata-sections \
+		src/syscall.c src/sys_pid.c src/sys_mem.c \
+		src/sys_listsyscall.c src/libstd.c src/libmem.c \
+		src/mm64.c src/mm-vm.c src/mm-memphy.c \
+		tests/test_memmap_real.c \
+		-Wl,--gc-sections $(LIB) -o $(OBJ)/test_memmap_real
+	./$(OBJ)/test_memmap_real

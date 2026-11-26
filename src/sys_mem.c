@@ -116,7 +116,7 @@ __sys_memmap (struct krnl_t *krnl, uint32_t pid, struct sc_regs *regs)
 
       ret = MEMPHY_read (krnl->mram, regs->a2, &value);
       if (ret == 0)
-        regs->a3 = value;
+        regs->a3 = (unsigned char)value;
       break;
 
     case SYSMEM_IO_WRITE:

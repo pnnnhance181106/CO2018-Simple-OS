@@ -11,6 +11,7 @@
 #include "cpu.h"
 #include "timer.h"
 #include "sched.h"
+#include "syscall.h"
 #include "loader.h"
 #include "mm.h"
 #ifdef MM64
@@ -23,6 +24,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 
 #include "sysbus.h"
 #include "dpi_rtl.h"
@@ -36,6 +38,7 @@ static pthread_mutex_t lifecycle_lock =
     PTHREAD_MUTEX_INITIALIZER;
 
 static int live_processes = 0;
+static atomic_int instruction_failed = ATOMIC_VAR_INIT(0);
 
 static int os_can_stop_cpu(void)
 {
@@ -215,11 +218,18 @@ static void * cpu_routine(void * args) {
 			printf("\tCPU %d: Processed %2d has finished\n",
 				id ,proc->pid);
     remove_proc(proc);
+
+    if (syscall_unregister_process(proc) != 0) {
+        fprintf(stderr, "[ERROR] Cannot unregister PID %u\n", proc->pid);
+        exit(EXIT_FAILURE);
+    }
+
     if (free_pcb_memph(proc) != 0)
 {
     fprintf(stderr,
             "[ERROR] Failed to release memory for process %u\n",
             proc->pid);
+    atomic_store(&instruction_failed, 1);
 }
 
      pthread_mutex_lock(&lifecycle_lock);
@@ -272,12 +282,32 @@ static void * cpu_routine(void * args) {
 {
     fprintf(stderr, "CPU %d: DMA failed for process %u\n",
             id, proc->pid);
+    atomic_store(&instruction_failed, 1);
 
     proc->pc = proc->code->size;
     next_slot(timer_id);
     continue;
 }
-        run(proc);
+        /* DMA_COMPLETION_PC_GUARD:
+     * DMA may complete after the process's final instruction.
+     * Allow the existing PCB cleanup branch to run next iteration.
+     */
+    if (proc->pc == proc->code->size) {
+        continue;
+    }
+
+    unsigned int executed_pc = proc->pc;
+    int run_result = run(proc);
+
+    printf("[EXEC] PID=%u PC=%u result=%d\n",
+           proc->pid, executed_pc, run_result);
+
+    if (run_result != 0) {
+        fprintf(stderr,
+                "[ERROR] CPU %d PID %u PC %u result=%d\n",
+                id, proc->pid, executed_pc, run_result);
+        atomic_store(&instruction_failed, 1);
+    }
 
 /* Check if the process submitted an asynchronous DMA request */
     int dma_wait = 0;
@@ -305,6 +335,7 @@ static void * cpu_routine(void * args) {
 {
     fprintf(stderr, "CPU %d: DMA failed for process %u\n",
             id, proc->pid);
+    atomic_store(&instruction_failed, 1);
     proc->pc = proc->code->size;
 }
 
@@ -423,12 +454,7 @@ static void *co_processor(void *arg)
      * This is necessary to ensure that the RTL simulation
      * is ready for DPI calls.
      */
-    if (rtl_dma_init_simulation() != 0)
-    {
-        fprintf(stderr,
-                "[DMA] Cannot initialize RTL simulation\n");
-        return (void *)1;
-    }
+    /* RTL was initialized by main before threads started. */
 
     while (1)
     {
@@ -542,6 +568,11 @@ static void * ld_routine(void * args) {
 #endif
 		printf("\tLoaded a process at %s, PID: %d PRIO: %ld\n",
 			ld_processes.path[i], proc->pid, ld_processes.prio[i]);
+		    if (syscall_register_process(proc) != 0) {
+		        fprintf(stderr, "[ERROR] Cannot register PID %u\n", proc->pid);
+		        exit(EXIT_FAILURE);
+		    }
+
 		    pthread_mutex_lock(&lifecycle_lock);
             live_processes++;
             pthread_mutex_unlock(&lifecycle_lock);
@@ -624,6 +655,13 @@ int main(int argc, char * argv[]) {
 	strcat(path, "input/");
 	strcat(path, argv[1]);
 	read_config(path);
+
+    /* Initialize DMA RTL before any worker or CPU can submit requests. */
+    if (rtl_dma_init_simulation() != 0) {
+        fprintf(stderr, "[ERROR] DMA RTL initialization failed\n");
+        return EXIT_FAILURE;
+    }
+
 
 	pthread_t * cpu = (pthread_t*)malloc(num_cpus * sizeof(pthread_t));
 	pthread_t * dma = (pthread_t*)malloc(sizeof(pthread_t));
@@ -719,7 +757,7 @@ if (dma_queue_init(&dma_queue) != 0) {
 	/* Stop timer */
 	stop_timer();
 
-	return 0;
+	return atomic_load(&instruction_failed) ? EXIT_FAILURE : EXIT_SUCCESS;
 
 }
 

@@ -8,36 +8,48 @@
  * for the sole purpose of studying while attending the course CO2018.
  */
 
+#ifndef SYSCALL_H
+#define SYSCALL_H
+
 #include "common.h"
 
+struct sc_regs
+{
+  arg_t a1;
+  arg_t a2;
+  arg_t a3;
+  arg_t a4;
+  arg_t a5;
+  arg_t a6;
 
-struct sc_regs {
-        arg_t a1;
-        arg_t a2;
-        arg_t a3;
-        arg_t a4;
-        arg_t a5;
-        arg_t a6;
+  /*
+   * orig_ax is used on entry for:
+   * - the syscall number (syscall, sysenter, int80)
+   * - error_code stored by the CPU on traps and exceptions
+   * - the interrupt number for device interrupts
+   */
+  uint32_t orig_ax;
 
-        /*
-         * orig_ax is used on entry for:
-         * - the syscall number (syscall, sysenter, int80)
-         * - error_code stored by the CPU on traps and exceptions
-         * - the interrupt number for device interrupts
-         */
-        uint32_t orig_ax;
-
-        int32_t flags;
+  int32_t flags;
 };
 
-
 /* This is used purely for kernel trace the table of system call */
-extern const char* sys_call_table[];
+extern const char *sys_call_table[];
 extern const int syscall_table_size;
 
 /* libsyscall interface */
-int __mm_swap_page(struct pcb_t *, addr_t , addr_t);
-int libsyscall(struct pcb_t*, uint32_t, arg_t, arg_t, arg_t);
-int _syscall(struct krnl_t*, uint32_t, uint32_t, struct sc_regs*);
-int __sys_ni_syscall(struct krnl_t*, struct sc_regs*);
+int __mm_swap_page (struct pcb_t *, addr_t, addr_t);
+int libsyscall (struct pcb_t *, uint32_t, arg_t, arg_t, arg_t);
+int _syscall (struct krnl_t *, uint32_t, uint32_t, struct sc_regs *);
+int __sys_ni_syscall (struct krnl_t *, struct sc_regs *);
 
+/* Synchronized PID registry */
+int syscall_register_process (struct pcb_t *proc);
+int syscall_unregister_process (struct pcb_t *proc);
+
+void syscall_pid_lock (void);
+void syscall_pid_unlock (void);
+
+struct pcb_t *syscall_find_process_locked (struct krnl_t *krnl, uint32_t pid);
+
+#endif /* SYSCALL_H */

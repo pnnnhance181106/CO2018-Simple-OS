@@ -85,8 +85,7 @@ static void teardown_fixture(struct mm_struct *mm, struct memphy_struct *mram)
     while (used != NULL)
     {
       struct framephy_struct *next = used->fp_next;
-      MEMPHY_put_freefp(mram, used->fpn);
-      free(used);
+      assert(MEMPHY_put_freefp(mram, used->fpn) == 0);
       used = next;
     }
     mram->used_fp_list = NULL;

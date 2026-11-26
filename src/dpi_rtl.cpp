@@ -88,6 +88,8 @@ extern "C" int dpi_rtl_dma_copy(uint64_t source, uint64_t destination, uint64_t 
     //       (unsigned long long) destination,
     //       (unsigned long long) length);
     
+    const uint64_t irq_before = dma_done_event_count();
+
     // Reset
     top->clk = 0;
     top->rst_n = 0;
@@ -145,7 +147,18 @@ extern "C" int dpi_rtl_dma_copy(uint64_t source, uint64_t destination, uint64_t 
     
     //printf("RTL DMA Copy: Completed in %d cycles, ch_done=%d\n", cycle, (int)top->ch_done);
 
-    return top->ch_done ? 0 : -1;
+    const uint64_t irq_after = dma_done_event_count();
+
+    if (!top->ch_done || irq_after != irq_before + 1) {
+        fprintf(stderr,
+                "[DMA IRQ] completion missing or unexpected: done=%u, events=%llu\n",
+                (unsigned)top->ch_done,
+                (unsigned long long)(irq_after - irq_before));
+        return -1;
+    }
+
+    printf("[DMA IRQ] completion acknowledged\n");
+    return 0;
 }
 
 

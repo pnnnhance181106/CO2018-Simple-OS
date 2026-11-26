@@ -9,11 +9,17 @@
  */
 
 #include "syscall.h"
+#include <stdio.h>
 
-int __sys_listsyscall(struct krnl_t *krnl, uint32_t pid, struct sc_regs* reg)
+int
+__sys_listsyscall (struct krnl_t *krnl, uint32_t pid, struct sc_regs *reg)
 {
-   for (int i = 0; i < syscall_table_size; i++)
-       printf("%s\n",sys_call_table[i]); 
+  (void)krnl;
+  (void)pid;
+  (void)reg;
 
-   return 0;
+  for (int i = 0; i < syscall_table_size; i++)
+    printf ("%s\n", sys_call_table[i]);
+
+  return 0;
 }

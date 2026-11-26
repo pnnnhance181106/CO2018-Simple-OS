@@ -14,6 +14,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include "sysbus.h"
 
 // Maximum number of memory banks supported
@@ -32,6 +33,7 @@ static int g_bank_count = 0;
 /* Physical RAM attached from Simple OS */
 static uint8_t *g_os_ram = NULL;
 static size_t g_os_ram_size = 0;
+static atomic_uint_fast64_t g_dma_done_events = ATOMIC_VAR_INIT(0);
 
 /* Attach Simple OS physical RAM to DMA system bus */
 int sysbus_attach_ram(void *storage, size_t size_bytes)
@@ -202,8 +204,16 @@ int dpi_bank_write32_legacy(long long offset, int value) {
 /**
  * DPI Callback: Called from RTL when DMA transfer completes
  */
+uint64_t dma_done_event_count(void)
+{
+    return (uint64_t)atomic_load_explicit(
+        &g_dma_done_events, memory_order_acquire);
+}
+
 void dma_done_callback(void)
 {
+    atomic_fetch_add_explicit(
+        &g_dma_done_events, 1, memory_order_release);
     printf("DMA completed\n");
     fflush(stdout);   // keep ordering vs. printf_IMPORTANT output
 }

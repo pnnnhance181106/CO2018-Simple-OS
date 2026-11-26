@@ -55,6 +55,7 @@ int dpi_bank_write32_legacy(long long offset, int value);
 
 // DPI Callback: Called from RTL when DMA transfer completes
 void dma_done_callback(void);
+uint64_t dma_done_event_count(void);
 #ifdef __cplusplus
 }
 #endif

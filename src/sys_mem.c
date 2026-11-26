@@ -8,98 +8,138 @@
  * for the sole purpose of studying while attending the course CO2018.
  */
 
-#include "syscall.h"
-#include "os-mm.h"
 #include "libmem.h"
+#include "os-mm.h"
 #include "queue.h"
 #include "sched.h"
+#include "syscall.h"
+#include <errno.h>
 #include <limits.h>
 
 #ifdef MM64
 #include "mm64.h"
+#define SYSCALL_PAGE_SIZE PAGING64_PAGESZ
 #else
 #include "mm.h"
+#define SYSCALL_PAGE_SIZE PAGING_PAGESZ
 #endif
 
-//typedef char BYTE;
+// typedef char BYTE;
 
-static struct pcb_t *find_process(struct krnl_t *krnl, uint32_t pid)
+int
+__sys_memmap (struct krnl_t *krnl, uint32_t pid, struct sc_regs *regs)
 {
-   struct queue_t *queues[] = {
-      krnl->running_list,
-      krnl->ready_queue,
-   };
+  if (krnl == NULL || regs == NULL)
+    return -EINVAL;
 
-   for (size_t q = 0; q < sizeof(queues) / sizeof(queues[0]); q++)
-   {
-      struct queue_t *queue = queues[q];
-      if (queue == NULL)
-         continue;
+  int ret = -EINVAL;
+  BYTE value = 0;
 
-      int count = queue->size;
-      if (count > MAX_QUEUE_SIZE)
-         count = MAX_QUEUE_SIZE;
-      for (int i = 0; i < count; i++)
-      {
-         struct pcb_t *proc = queue->proc[i];
-         if (proc != NULL && proc->pid == pid)
-            return proc;
-      }
-   }
+  /* Protect PCB lifetime during the entire syscall. */
+  syscall_pid_lock ();
 
-#ifdef MLQ_SCHED
-   if (krnl->mlq_ready_queue != NULL)
-   {
-      for (int prio = 0; prio < MAX_PRIO; prio++)
-      {
-         struct queue_t *queue = &krnl->mlq_ready_queue[prio];
-         int count = queue->size;
-         if (count > MAX_QUEUE_SIZE)
-            count = MAX_QUEUE_SIZE;
-         for (int i = 0; i < count; i++)
-         {
-            struct pcb_t *proc = queue->proc[i];
-            if (proc != NULL && proc->pid == pid)
-               return proc;
-         }
-      }
-   }
+  struct pcb_t *caller = syscall_find_process_locked (krnl, pid);
+
+  if (caller == NULL)
+    {
+      ret = -ESRCH;
+      goto out;
+    }
+
+  if (caller->mm == NULL)
+    goto out;
+
+  switch (regs->a1)
+    {
+    case SYSMEM_MAP_OP:
+      if (regs->a3 == 0 || regs->a3 > INT_MAX
+          || regs->a2 % SYSCALL_PAGE_SIZE != 0)
+        break;
+
+      /* Reject address arithmetic overflow. */
+      if (regs->a3 > ((addr_t)-1 - regs->a2) / SYSCALL_PAGE_SIZE)
+        break;
+
+#ifdef MM64
+      /* User processes cannot map kernel memory. */
+      if (!paging64_is_user_addr (regs->a2)
+          || !paging64_is_user_addr (regs->a2 + regs->a3 * SYSCALL_PAGE_SIZE
+                                     - 1))
+        {
+          ret = -EACCES;
+          break;
+        }
 #endif
 
-   return NULL;
-}
+      ret = vmap_pgd_memset (caller, regs->a2, (int)regs->a3);
+      break;
 
-int __sys_memmap(struct krnl_t *krnl, uint32_t pid, struct sc_regs* regs)
-{
-   if (krnl == NULL || regs == NULL)
-      return -1;
+    case SYSMEM_INC_OP:
+      if (regs->a2 > INT_MAX || regs->a3 == 0)
+        break;
+      ret = inc_vma_limit (caller, (int)regs->a2, regs->a3);
+      break;
 
-   int memop = regs->a1;
-   BYTE value;
-   struct pcb_t *caller = find_process(krnl, pid);
-   if (caller == NULL || caller->mm == NULL)
-      return -1;
+    case SYSMEM_SWP_OP:
+      /* Check RAM and SWAP device boundaries. */
+      if (krnl->mram == NULL || krnl->active_mswp == NULL
+          || krnl->mram->storage == NULL || krnl->active_mswp->storage == NULL
+          || krnl->mram->maxsz <= 0 || krnl->active_mswp->maxsz <= 0)
+        break;
 
-   switch (memop) {
-   case SYSMEM_MAP_OP:
-            if (regs->a3 > INT_MAX)
-               return -1;
-            return vmap_pgd_memset(caller, regs->a2, (int)regs->a3);
-   case SYSMEM_INC_OP:
-            if (regs->a2 > INT_MAX)
-               return -1;
-            return inc_vma_limit(caller, (int)regs->a2, regs->a3);
-   case SYSMEM_SWP_OP:
-            return __mm_swap_page(caller, regs->a2, regs->a3);
-   case SYSMEM_IO_READ:
-            if (MEMPHY_read(krnl->mram, regs->a2, &value) != 0)
-               return -1;
-            regs->a3 = value;
-            return 0;
-   case SYSMEM_IO_WRITE:
-            return MEMPHY_write(krnl->mram, regs->a2, (BYTE)regs->a3);
-   default:
-            printf("Memop code: %d\n", memop);
-            return -1;
-   }
+      if (regs->a2 >= (addr_t)krnl->mram->maxsz / SYSCALL_PAGE_SIZE
+          || regs->a3 >= (addr_t)krnl->active_mswp->maxsz / SYSCALL_PAGE_SIZE)
+        break;
+
+      /* Both frames must belong to the calling process. */
+      if (!MEMPHY_frame_owned (krnl->mram, regs->a2, caller->mm)
+          || !MEMPHY_frame_owned (krnl->active_mswp, regs->a3, caller->mm))
+        {
+          ret = -EACCES;
+          break;
+        }
+
+      ret = __mm_swap_page (caller, regs->a2, regs->a3);
+      break;
+
+    case SYSMEM_IO_READ:
+      if (krnl->mram == NULL || krnl->mram->storage == NULL
+          || krnl->mram->maxsz <= 0 || regs->a2 >= (addr_t)krnl->mram->maxsz)
+        break;
+
+      if (!MEMPHY_frame_owned (krnl->mram, regs->a2 / SYSCALL_PAGE_SIZE,
+                               caller->mm))
+        {
+          ret = -EACCES;
+          break;
+        }
+
+      ret = MEMPHY_read (krnl->mram, regs->a2, &value);
+      if (ret == 0)
+        regs->a3 = value;
+      break;
+
+    case SYSMEM_IO_WRITE:
+      if (krnl->mram == NULL || krnl->mram->storage == NULL
+          || krnl->mram->maxsz <= 0 || regs->a2 >= (addr_t)krnl->mram->maxsz)
+        break;
+
+      if (!MEMPHY_frame_owned (krnl->mram, regs->a2 / SYSCALL_PAGE_SIZE,
+                               caller->mm))
+        {
+          ret = -EACCES;
+          break;
+        }
+
+      ret = MEMPHY_write (krnl->mram, regs->a2, (BYTE)regs->a3);
+      break;
+
+    default:
+      ret = -EINVAL;
+      break;
+    }
+
+out:
+  syscall_pid_unlock ();
+  return ret;
 }

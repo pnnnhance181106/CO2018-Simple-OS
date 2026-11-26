@@ -1,5 +1,5 @@
-#ifndef QUEUE_H
-#define QUEUE_H
+#ifndef OSSIM_SCHED_H
+#define OSSIM_SCHED_H
 
 #include "common.h"
 
@@ -26,7 +26,7 @@ void put_proc(struct pcb_t * proc);
 
 /* Add a new process to ready queue */
 void add_proc(struct pcb_t * proc);
-
+void remove_proc(struct pcb_t *proc);
 #ifdef __cplusplus
 }
 #endif

@@ -11,7 +11,7 @@ int empty(struct queue_t *q)
 
 void enqueue(struct queue_t *q, struct pcb_t *proc)
 {
-        if (q == NULL || q -> size >= MAX_QUEUE_SIZE || proc == NULL) {
+        if (q == NULL || q -> size >= MAX_QUEUE_SIZE || q-> size < 0 || proc == NULL) {
                 return;
         }
 
@@ -21,7 +21,7 @@ void enqueue(struct queue_t *q, struct pcb_t *proc)
 struct pcb_t *dequeue(struct queue_t *q)
 {
          //Dung fifo
-        if (q == NULL || q->size == 0 || q->size > MAX_QUEUE_SIZE) return NULL; 
+        if (q == NULL || q->size <= 0 || q->size > MAX_QUEUE_SIZE) return NULL;
 
         struct pcb_t *curr_proc = q->proc[0]; //lay process dau tien ra 
 
@@ -38,7 +38,7 @@ struct pcb_t *dequeue(struct queue_t *q)
 
 struct pcb_t *purgequeue(struct queue_t *q, struct pcb_t *proc)
 {
-        if (q == NULL || q -> size == 0 || proc == NULL || q->size > MAX_QUEUE_SIZE) {
+        if (q == NULL || q -> size <= 0 || proc == NULL || q->size > MAX_QUEUE_SIZE) {
                 return NULL;
         }
 

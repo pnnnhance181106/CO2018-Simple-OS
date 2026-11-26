@@ -8,6 +8,9 @@
  * for the sole purpose of studying while attending the course CO2018.
  */
 
+#ifndef SYSCALL_H
+#define SYSCALL_H
+
 #include "common.h"
 
 struct sc_regs
@@ -48,3 +51,5 @@ void syscall_pid_lock (void);
 void syscall_pid_unlock (void);
 
 struct pcb_t *syscall_find_process_locked (struct krnl_t *krnl, uint32_t pid);
+
+#endif /* SYSCALL_H */

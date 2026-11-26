@@ -225,6 +225,7 @@ static void * cpu_routine(void * args) {
 
     if (free_pcb_memph(proc) != 0)
 {
+    atomic_store(&instruction_failed, 1);
     fprintf(stderr,
             "[ERROR] Failed to release memory for process %u\n",
             proc->pid);

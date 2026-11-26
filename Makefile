@@ -151,3 +151,56 @@ test-mm64: $(OBJ)
 		-Wl,--gc-sections $(LIB) \
 		-o $(OBJ)/test_mm64
 	./$(OBJ)/test_mm64
+# System Calls + synchronization regression suite (Phuoc).
+# These unit tests use mocks for selected memory handlers. They do not
+# replace the real OS DMA integration tests or the team's MM64 tests.
+SYSCALL_TEST_CFLAGS = $(INC) -std=gnu11 -g -Wall -Wextra -ffunction-sections -fdata-sections
+SYSCALL_TEST_LFLAGS = -Wl,--gc-sections $(LIB)
+
+$(OBJ)/test_syscall_header_guard_phuoc: tests/test_syscall_header_guard_phuoc.c $(HEADER) | $(OBJ)
+	$(CC) $(SYSCALL_TEST_CFLAGS) $< $(SYSCALL_TEST_LFLAGS) -o $@
+
+$(OBJ)/test_syscall_dispatch_phuoc: src/syscall.c tests/test_syscall_dispatch_phuoc.c $(SRC)/syscalltbl.lst $(HEADER) | $(OBJ)
+	$(CC) $(SYSCALL_TEST_CFLAGS) src/syscall.c tests/test_syscall_dispatch_phuoc.c $(SYSCALL_TEST_LFLAGS) -o $@
+
+$(OBJ)/test_syscall_pid_phuoc: src/sys_pid.c tests/test_syscall_pid_phuoc.c $(HEADER) | $(OBJ)
+	$(CC) $(SYSCALL_TEST_CFLAGS) src/sys_pid.c tests/test_syscall_pid_phuoc.c $(SYSCALL_TEST_LFLAGS) -o $@
+
+$(OBJ)/test_syscall_pid_concurrent_phuoc: src/sys_pid.c tests/test_syscall_pid_concurrent_phuoc.c $(HEADER) | $(OBJ)
+	$(CC) $(SYSCALL_TEST_CFLAGS) src/sys_pid.c tests/test_syscall_pid_concurrent_phuoc.c $(SYSCALL_TEST_LFLAGS) -o $@
+
+$(OBJ)/test_syscall_mem_ownership_phuoc: src/sys_mem.c src/sys_pid.c src/mm-memphy.c tests/test_syscall_mem_ownership_phuoc.c $(HEADER) | $(OBJ)
+	$(CC) $(SYSCALL_TEST_CFLAGS) src/sys_mem.c src/sys_pid.c src/mm-memphy.c tests/test_syscall_mem_ownership_phuoc.c $(SYSCALL_TEST_LFLAGS) -o $@
+
+$(OBJ)/test_syscall_map_swp_phuoc: src/sys_mem.c src/sys_pid.c src/mm-memphy.c tests/test_syscall_map_swp_phuoc.c $(HEADER) | $(OBJ)
+	$(CC) $(SYSCALL_TEST_CFLAGS) src/sys_mem.c src/sys_pid.c src/mm-memphy.c tests/test_syscall_map_swp_phuoc.c $(SYSCALL_TEST_LFLAGS) -o $@
+
+$(OBJ)/test_sched_lifecycle_phuoc: src/sched.c src/queue.c tests/test_sched_lifecycle_phuoc.c $(HEADER) | $(OBJ)
+	$(CC) $(SYSCALL_TEST_CFLAGS) src/sched.c src/queue.c tests/test_sched_lifecycle_phuoc.c $(SYSCALL_TEST_LFLAGS) -o $@
+
+.PHONY: test-syscall test-syscall-style
+
+test-syscall: $(OBJ)/test_syscall_header_guard_phuoc \
+              $(OBJ)/test_syscall_dispatch_phuoc \
+              $(OBJ)/test_syscall_pid_phuoc \
+              $(OBJ)/test_syscall_pid_concurrent_phuoc \
+              $(OBJ)/test_syscall_mem_ownership_phuoc \
+              $(OBJ)/test_syscall_map_swp_phuoc \
+              $(OBJ)/test_sched_lifecycle_phuoc
+	@set -e; for test in \
+	  test_syscall_header_guard_phuoc \
+	  test_syscall_dispatch_phuoc \
+	  test_syscall_pid_phuoc \
+	  test_syscall_pid_concurrent_phuoc \
+	  test_syscall_mem_ownership_phuoc \
+	  test_syscall_map_swp_phuoc \
+	  test_sched_lifecycle_phuoc; do \
+	  echo "===== $$test ====="; ./$(OBJ)/$$test; \
+	done
+
+test-syscall-style:
+	@command -v clang-format >/dev/null || { echo "clang-format missing"; exit 1; }
+	@set -e; for file in src/syscall.c src/sys_pid.c src/sys_mem.c src/sys_listsyscall.c src/libstd.c include/syscall.h; do \
+	  clang-format --style=GNU "$$file" | cmp -s "$$file" - || { echo "GNU style FAIL: $$file"; exit 1; }; \
+	  echo "GNU style PASS: $$file"; \
+	done

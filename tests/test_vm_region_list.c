@@ -84,6 +84,14 @@ int MEMPHY_put_freefp(struct memphy_struct *mp, addr_t fpn)
   return -1;
 }
 
+/* Stub: frame pin not relevant for vm_region tests */
+int MEMPHY_is_pinned(struct memphy_struct *mp, addr_t fpn)
+{
+  (void)mp;
+  (void)fpn;
+  return 0;
+}
+
 int enlist_pgn_node(struct pgn_t **pgnlist, addr_t pgn)
 {
   (void)pgnlist;

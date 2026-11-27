@@ -189,7 +189,6 @@ int MEMPHY_format(struct memphy_struct *mp, int pagesz)
       fp->fpn = iter;
       fp->fp_next = NULL;
       fp->owner = NULL;
-      fp->pin_count = 0;
       *tail = fp;
       tail = &fp->fp_next;
    }
@@ -388,7 +387,7 @@ int MEMPHY_put_freefp(struct memphy_struct *mp, addr_t fpn)
    while (*link != NULL && (*link)->fpn != fpn)
       link = &(*link)->fp_next;
 
-   if (*link == NULL || (*link)->pin_count > 0)
+   if (*link == NULL)
    {
       pthread_mutex_unlock(&memphy_lock);
       return -1;
@@ -397,7 +396,6 @@ int MEMPHY_put_freefp(struct memphy_struct *mp, addr_t fpn)
    node = *link;
    *link = node->fp_next;
    node->owner = NULL;
-   node->pin_count = 0;
    node->fp_next = mp->free_fp_list;
    mp->free_fp_list = node;
    pthread_mutex_unlock(&memphy_lock);
@@ -428,7 +426,7 @@ int MEMPHY_put_freefp_range(struct memphy_struct *mp, addr_t first_fpn,
       node = mp->used_fp_list;
       while (node != NULL && node->fpn != target)
          node = node->fp_next;
-      if (node == NULL || node->pin_count > 0)
+      if (node == NULL)
       {
          pthread_mutex_unlock(&memphy_lock);
          return -1;
@@ -474,74 +472,6 @@ int MEMPHY_frame_owned(struct memphy_struct *mp, addr_t fpn,
    return owned;
 }
 
-int MEMPHY_pin_frame(struct memphy_struct *mp, addr_t fpn)
-{
-   struct framephy_struct *fp;
-   int ret = -1;
-
-   if (mp == NULL)
-      return -1;
-
-   pthread_mutex_lock(&memphy_lock);
-   for (fp = mp->used_fp_list; fp != NULL; fp = fp->fp_next)
-   {
-      if (fp->fpn == fpn)
-      {
-         fp->pin_count++;
-         ret = 0;
-         break;
-      }
-   }
-   pthread_mutex_unlock(&memphy_lock);
-   return ret;
-}
-
-int MEMPHY_unpin_frame(struct memphy_struct *mp, addr_t fpn)
-{
-   struct framephy_struct *fp;
-   int ret = -1;
-
-   if (mp == NULL)
-      return -1;
-
-   pthread_mutex_lock(&memphy_lock);
-   for (fp = mp->used_fp_list; fp != NULL; fp = fp->fp_next)
-   {
-      if (fp->fpn == fpn)
-      {
-         if (fp->pin_count > 0)
-         {
-            fp->pin_count--;
-            ret = 0;
-         }
-         break;
-      }
-   }
-   pthread_mutex_unlock(&memphy_lock);
-   return ret;
-}
-
-int MEMPHY_is_pinned(struct memphy_struct *mp, addr_t fpn)
-{
-   struct framephy_struct *fp;
-   int pinned = 0;
-
-   if (mp == NULL)
-      return 0;
-
-   pthread_mutex_lock(&memphy_lock);
-   for (fp = mp->used_fp_list; fp != NULL; fp = fp->fp_next)
-   {
-      if (fp->fpn == fpn)
-      {
-         pinned = fp->pin_count > 0;
-         break;
-      }
-   }
-   pthread_mutex_unlock(&memphy_lock);
-   return pinned;
-}
-
 int MEMPHY_release_owner(struct memphy_struct *mp, struct mm_struct *owner)
 {
    struct framephy_struct **link;
@@ -555,7 +485,7 @@ int MEMPHY_release_owner(struct memphy_struct *mp, struct mm_struct *owner)
    while (*link != NULL)
    {
       struct framephy_struct *fp = *link;
-      if (fp->owner == owner && fp->pin_count == 0)
+      if (fp->owner == owner)
       {
          *link = fp->fp_next;
          fp->owner = NULL;

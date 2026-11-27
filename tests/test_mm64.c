@@ -8,32 +8,12 @@
  */
 #include "mm64.h"
 #include "common.h"
-#include "dma.h"
 #include "libmem.h"
 #include "syscall.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-
-static int stub_dma_rc = 0;
-static size_t stub_dma_calls = 0;
-static struct dma_segment_t stub_dma_segments[16];
-static size_t stub_dma_seg_count = 0;
-
-int dma_submit_segments(struct pcb_t *caller,
-                        const struct dma_segment_t *segments, size_t count)
-{
-  (void)caller;
-  stub_dma_calls++;
-  if (stub_dma_rc != 0)
-    return stub_dma_rc;
-  if (segments == NULL || count == 0 || count > 16)
-    return -1;
-  memcpy(stub_dma_segments, segments, count * sizeof(*segments));
-  stub_dma_seg_count = count;
-  return 0;
-}
 
 int _syscall(struct krnl_t *krnl, uint32_t pid, uint32_t syscall_num,
              struct sc_regs *regs)
@@ -817,164 +797,6 @@ static void test_copy_user_kernel(void)
   printf("test_copy_user_kernel: OK\n");
 }
 
-static void test_pin_protects_frame_from_swap_and_release(void)
-{
-  struct pcb_t proc;
-  struct krnl_t krnl;
-  struct mm_struct mm;
-  struct memphy_struct mram;
-  struct memphy_struct mswp[PAGING_MAX_MMSWP];
-  struct vm_rg_struct mapped_rg;
-  addr_t first_fpn, second_fpn;
-  int i;
-
-  setup_fixture(&proc, &krnl, &mm, &mram, 2);
-  memset(mswp, 0, sizeof(mswp));
-  for (i = 0; i < PAGING_MAX_MMSWP; i++)
-    assert(init_memphy(&mswp[i], 2 * PAGING64_PAGESZ, 0) == 0);
-  krnl.mswp = (struct memphy_struct **)calloc(PAGING_MAX_MMSWP,
-                                              sizeof(struct memphy_struct *));
-  assert(krnl.mswp != NULL);
-  for (i = 0; i < PAGING_MAX_MMSWP; i++)
-    krnl.mswp[i] = &mswp[i];
-  krnl.active_mswp = &mswp[0];
-  krnl.active_mswp_id = 0;
-
-  assert(vm_map_ram(&proc, 0, 0, 0x1000, 1, &mapped_rg) == 0);
-  assert(vm_map_ram(&proc, 0, 0, 0x2000, 1, &mapped_rg) == 0);
-  first_fpn = PTE64_GETVAL(pte_get_entry(&mm, PAGING64_PGN(0x1000), &proc),
-                           PAGING64_PTE_FPN_MASK, PAGING_PTE_FPN_LOBIT);
-  second_fpn = PTE64_GETVAL(pte_get_entry(&mm, PAGING64_PGN(0x2000), &proc),
-                            PAGING64_PTE_FPN_MASK, PAGING_PTE_FPN_LOBIT);
-
-  assert(MEMPHY_pin_frame(&mram, first_fpn) == 0);
-  assert(MEMPHY_is_pinned(&mram, first_fpn) == 1);
-  assert(MEMPHY_put_freefp(&mram, first_fpn) == -1);
-
-  /* Swap-out must skip pinned first_fpn and evict second_fpn instead. */
-  assert(paging64_swap_out_one(&proc) == 0);
-  assert(PTE64_IS_PRESENT(pte_get_entry(&mm, PAGING64_PGN(0x1000), &proc)));
-  assert(PTE64_IS_SWAPPED(pte_get_entry(&mm, PAGING64_PGN(0x2000), &proc)));
-  assert(MEMPHY_is_pinned(&mram, first_fpn) == 1);
-
-  /* With only the pinned page left in FIFO, swap-out fails and keeps it in FIFO. */
-  assert(paging64_swap_out_one(&proc) == -1);
-  assert(mm.fifo_pgn != NULL && mm.fifo_pgn->pgn == PAGING64_PGN(0x1000));
-  assert(MEMPHY_frame_owned(&mram, first_fpn, &mm) == 1);
-  (void)second_fpn;
-
-  assert(MEMPHY_unpin_frame(&mram, first_fpn) == 0);
-  assert(MEMPHY_is_pinned(&mram, first_fpn) == 0);
-  assert(paging64_swap_out_one(&proc) == 0);
-  assert(PTE64_IS_SWAPPED(pte_get_entry(&mm, PAGING64_PGN(0x1000), &proc)));
-
-  assert(free_pcb_memph(&proc) == 0);
-  free(krnl.mswp);
-  teardown_fixture(&mm, &mram);
-  for (i = 0; i < PAGING_MAX_MMSWP; i++)
-  {
-    struct framephy_struct *fp = mswp[i].free_fp_list;
-    while (fp != NULL)
-    {
-      struct framephy_struct *next = fp->fp_next;
-      free(fp);
-      fp = next;
-    }
-    free(mswp[i].storage);
-  }
-  printf("test_pin_protects_frame_from_swap_and_release: OK\n");
-}
-
-static void test_dma_memcpy_pins_and_swaps_in(void)
-{
-  struct pcb_t proc;
-  struct krnl_t krnl;
-  struct mm_struct user_mm, kernel_mm;
-  struct memphy_struct mram;
-  struct memphy_struct mswp[PAGING_MAX_MMSWP];
-  struct vm_rg_struct mapped_rg;
-  addr_t user_fpn, kernel_fpn;
-  int i;
-
-  setup_fixture(&proc, &krnl, &user_mm, &mram, 4);
-  memset(mswp, 0, sizeof(mswp));
-  for (i = 0; i < PAGING_MAX_MMSWP; i++)
-    assert(init_memphy(&mswp[i], 4 * PAGING64_PAGESZ, 0) == 0);
-  krnl.mswp = (struct memphy_struct **)calloc(PAGING_MAX_MMSWP,
-                                              sizeof(struct memphy_struct *));
-  assert(krnl.mswp != NULL);
-  for (i = 0; i < PAGING_MAX_MMSWP; i++)
-    krnl.mswp[i] = &mswp[i];
-  krnl.active_mswp = &mswp[0];
-  krnl.active_mswp_id = 0;
-
-  assert(init_mm(&kernel_mm, &proc) == 0);
-  krnl.mm = &kernel_mm;
-
-  /* Map 1 user page and push it to swap so DMA must swap it in first. */
-  user_mm.mmap->vm_start = 0x1000;
-  user_mm.mmap->vm_end = 0x2000;
-  user_mm.mmap->sbrk = 0x1040;
-  assert(vm_map_ram(&proc, 0, 0, 0x1000, 1, &mapped_rg) == 0);
-  user_mm.symrgtbl[0].rg_start = 0x1000;
-  user_mm.symrgtbl[0].rg_end = 0x1040;
-  assert(pg_setval(&user_mm, 0x1000, 0x5a, &proc) == 0);
-  assert(paging64_swap_out_one(&proc) == 0);
-  assert(PTE64_IS_SWAPPED(pte_get_entry(&user_mm, PAGING64_PGN(0x1000), &proc)));
-
-  /* Allocate 1 owned RAM frame for kernel destination. */
-  assert(MEMPHY_get_freefp_owned(&mram, &kernel_fpn, &kernel_mm) == 0);
-  assert(pte_set_fpn(&kernel_mm, PAGING64_PGN(KERNEL_BASE_ADDR),
-                     kernel_fpn, &proc) == 0);
-  kernel_mm.mmap->vm_start = KERNEL_BASE_ADDR;
-  kernel_mm.mmap->vm_end = KERNEL_BASE_ADDR + PAGING64_PAGESZ;
-  kernel_mm.mmap->sbrk = KERNEL_BASE_ADDR + 0x40;
-  kernel_mm.symrgtbl[0].rg_start = KERNEL_BASE_ADDR;
-  kernel_mm.symrgtbl[0].rg_end = KERNEL_BASE_ADDR + 0x40;
-
-  stub_dma_rc = 0;
-  stub_dma_calls = 0;
-  stub_dma_seg_count = 0;
-  assert(libmem_dma_memcpy(&proc, 0, 0, 0, 16) == 0);
-  assert(stub_dma_calls == 1 && stub_dma_seg_count == 1);
-  assert(PTE64_IS_PRESENT(pte_get_entry(&user_mm, PAGING64_PGN(0x1000), &proc)));
-  user_fpn = (addr_t)(stub_dma_segments[0].source / PAGING64_PAGESZ);
-  assert(MEMPHY_is_pinned(&mram, user_fpn) == 1);
-  assert(MEMPHY_is_pinned(&mram, kernel_fpn) == 1);
-
-  assert(libmem_dma_unpin_segments(&mram, stub_dma_segments,
-                                   stub_dma_seg_count) == 0);
-  assert(MEMPHY_is_pinned(&mram, user_fpn) == 0);
-  assert(MEMPHY_is_pinned(&mram, kernel_fpn) == 0);
-
-  /* Failed submission must unpin both frames automatically. */
-  stub_dma_rc = -1;
-  assert(libmem_dma_memcpy(&proc, 0, 0, 0, 16) == -1);
-  assert(MEMPHY_is_pinned(&mram, user_fpn) == 0);
-  assert(MEMPHY_is_pinned(&mram, kernel_fpn) == 0);
-  stub_dma_rc = 0;
-
-  assert(MEMPHY_release_owner(&mram, &kernel_mm) == 1);
-  assert(free_pcb_memph(&proc) == 0);
-  free(krnl.mswp);
-  mm64_free_tables(&kernel_mm);
-  free(kernel_mm.mmap->vm_freerg_list);
-  free(kernel_mm.mmap);
-  teardown_fixture(&user_mm, &mram);
-  for (i = 0; i < PAGING_MAX_MMSWP; i++)
-  {
-    struct framephy_struct *fp = mswp[i].free_fp_list;
-    while (fp != NULL)
-    {
-      struct framephy_struct *next = fp->fp_next;
-      free(fp);
-      fp = next;
-    }
-    free(mswp[i].storage);
-  }
-  printf("test_dma_memcpy_pins_and_swaps_in: OK\n");
-}
-
 int main(void)
 {
   test_memphy_frame_ownership();
@@ -993,8 +815,6 @@ int main(void)
   test_kmalloc_contiguous_frames();
   test_pg_getval_setval_and_region_io();
   test_copy_user_kernel();
-  test_pin_protects_frame_from_swap_and_release();
-  test_dma_memcpy_pins_and_swaps_in();
 
   printf("ALL test_mm64 TESTS PASSED\n");
   return 0;

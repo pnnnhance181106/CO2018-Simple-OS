@@ -297,6 +297,15 @@ static void * cpu_routine(void * args) {
     }
 
     unsigned int executed_pc = proc->pc;
+
+    printf("[TRACE] tick=%lu cpu=%d pid=%u prio=%lu pc=%u left=%d\n",
+       (unsigned long)current_time(),
+       id,
+       (unsigned int)proc->pid,
+       (unsigned long)proc->prio,
+       executed_pc,
+       time_left);
+
     int run_result = run(proc);
 
     printf("[EXEC] PID=%u PC=%u result=%d\n",

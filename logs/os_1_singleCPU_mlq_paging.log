@@ -1,0 +1,330 @@
+[ERROR] CPU 0 PID 2 PC 5 result=-1
+Initialized dma_rtl simulation
+Time slot   0
+ld_routine
+Time slot   1
+	Loaded a process at input/proc/s3, PID: 1 PRIO: 3
+	CPU 0: Dispatched process  1
+[TRACE] tick=1 cpu=0 pid=1 prio=3 pc=0 left=2
+[EXEC] PID=1 PC=0 result=0
+Time slot   2
+[TRACE] tick=2 cpu=0 pid=1 prio=3 pc=1 left=1
+[EXEC] PID=1 PC=1 result=0
+Time slot   3
+	CPU 0: Put process  1 to run queue
+	CPU 0: Dispatched process  1
+[TRACE] tick=3 cpu=0 pid=1 prio=3 pc=2 left=2
+[EXEC] PID=1 PC=2 result=0
+	Loaded a process at input/proc/m0s, PID: 2 PRIO: 3
+Time slot   4
+[TRACE] tick=4 cpu=0 pid=1 prio=3 pc=3 left=1
+[EXEC] PID=1 PC=3 result=0
+	Loaded a process at input/proc/s4, PID: 3 PRIO: 4
+Time slot   5
+	CPU 0: Put process  1 to run queue
+	CPU 0: Dispatched process  2
+[TRACE] tick=5 cpu=0 pid=2 prio=3 pc=0 left=2
+	Loaded a process at input/proc/s2, PID: 4 PRIO: 3
+ PDG=00007dc65c0075e0 P4g=00007dc654000c20 PUD=00007dc654001c30 PMD=00007dc654002c40
+[EXEC] PID=2 PC=0 result=0
+Time slot   6
+[TRACE] tick=6 cpu=0 pid=2 prio=3 pc=1 left=1
+ PDG=00007dc65c0075e0 P4g=00007dc654000c20 PUD=00007dc654001c30 PMD=00007dc654002c40
+[EXEC] PID=2 PC=1 result=0
+Time slot   7
+	CPU 0: Put process  2 to run queue
+	CPU 0: Dispatched process  1
+[TRACE] tick=7 cpu=0 pid=1 prio=3 pc=4 left=2
+[EXEC] PID=1 PC=4 result=0
+	Loaded a process at input/proc/p1s, PID: 5 PRIO: 2
+Time slot   8
+[TRACE] tick=8 cpu=0 pid=1 prio=3 pc=5 left=1
+[EXEC] PID=1 PC=5 result=0
+Time slot   9
+	Loaded a process at input/proc/s0, PID: 6 PRIO: 1
+	CPU 0: Put process  1 to run queue
+	CPU 0: Dispatched process  4
+[TRACE] tick=9 cpu=0 pid=4 prio=3 pc=0 left=2
+[EXEC] PID=4 PC=0 result=0
+Time slot  10
+[TRACE] tick=10 cpu=0 pid=4 prio=3 pc=1 left=1
+[EXEC] PID=4 PC=1 result=0
+Time slot  11
+	Loaded a process at input/proc/m1s, PID: 7 PRIO: 2
+	CPU 0: Put process  4 to run queue
+	CPU 0: Dispatched process  2
+[TRACE] tick=11 cpu=0 pid=2 prio=3 pc=2 left=2
+libfree:229
+ PDG=00007dc65c0075e0 P4g=00007dc654000c20 PUD=00007dc654001c30 PMD=00007dc654002c40
+[EXEC] PID=2 PC=2 result=0
+Time slot  12
+[TRACE] tick=12 cpu=0 pid=2 prio=3 pc=3 left=1
+ PDG=00007dc65c0075e0 P4g=00007dc654000c20 PUD=00007dc654001c30 PMD=00007dc654002c40
+[EXEC] PID=2 PC=3 result=0
+Time slot  13
+	CPU 0: Put process  2 to run queue
+	CPU 0: Dispatched process  1
+[TRACE] tick=13 cpu=0 pid=1 prio=3 pc=6 left=2
+[EXEC] PID=1 PC=6 result=0
+Time slot  14
+[TRACE] tick=14 cpu=0 pid=1 prio=3 pc=7 left=1
+[EXEC] PID=1 PC=7 result=0
+	CPU 0: Put process  1 to run queue
+	CPU 0: Dispatched process  4
+[TRACE] tick=15 cpu=0 pid=4 prio=3 pc=2 left=2
+[EXEC] PID=4 PC=2 result=0
+Time slot  15
+[TRACE] tick=16 cpu=0 pid=4 prio=3 pc=3 left=1
+[EXEC] PID=4 PC=3 result=0
+Time slot  16
+	Loaded a process at input/proc/s1, PID: 8 PRIO: 0
+	CPU 0: Put process  4 to run queue
+	CPU 0: Dispatched process  2
+[TRACE] tick=17 cpu=0 pid=2 prio=3 pc=4 left=2
+ PDG=00007dc65c0075e0 P4g=00007dc654000c20 PUD=00007dc654001c30 PMD=00007dc654002c40
+[EXEC] PID=2 PC=4 result=0
+Time slot  17
+[TRACE] tick=18 cpu=0 pid=2 prio=3 pc=5 left=1
+[EXEC] PID=2 PC=5 result=-1
+Time slot  18
+Time slot  19
+	CPU 0: Processed  2 has finished
+	CPU 0: Dispatched process  1
+[TRACE] tick=19 cpu=0 pid=1 prio=3 pc=8 left=2
+[EXEC] PID=1 PC=8 result=0
+Time slot  20
+[TRACE] tick=20 cpu=0 pid=1 prio=3 pc=9 left=1
+[EXEC] PID=1 PC=9 result=0
+Time slot  21
+	CPU 0: Put process  1 to run queue
+	CPU 0: Dispatched process  4
+[TRACE] tick=21 cpu=0 pid=4 prio=3 pc=4 left=2
+[EXEC] PID=4 PC=4 result=0
+Time slot  22
+[TRACE] tick=22 cpu=0 pid=4 prio=3 pc=5 left=1
+[EXEC] PID=4 PC=5 result=0
+Time slot  23
+	CPU 0: Put process  4 to run queue
+	CPU 0: Dispatched process  1
+[TRACE] tick=23 cpu=0 pid=1 prio=3 pc=10 left=2
+[EXEC] PID=1 PC=10 result=0
+Time slot  24
+	CPU 0: Processed  1 has finished
+	CPU 0: Dispatched process  4
+[TRACE] tick=24 cpu=0 pid=4 prio=3 pc=6 left=2
+[EXEC] PID=4 PC=6 result=0
+Time slot  25
+[TRACE] tick=25 cpu=0 pid=4 prio=3 pc=7 left=1
+[EXEC] PID=4 PC=7 result=0
+Time slot  26
+	CPU 0: Put process  4 to run queue
+	CPU 0: Dispatched process  4
+[TRACE] tick=26 cpu=0 pid=4 prio=3 pc=8 left=2
+[EXEC] PID=4 PC=8 result=0
+Time slot  27
+[TRACE] tick=27 cpu=0 pid=4 prio=3 pc=9 left=1
+[EXEC] PID=4 PC=9 result=0
+Time slot  28
+	CPU 0: Put process  4 to run queue
+	CPU 0: Dispatched process  4
+[TRACE] tick=28 cpu=0 pid=4 prio=3 pc=10 left=2
+[EXEC] PID=4 PC=10 result=0
+Time slot  29
+[TRACE] tick=29 cpu=0 pid=4 prio=3 pc=11 left=1
+[EXEC] PID=4 PC=11 result=0
+Time slot  30
+	CPU 0: Processed  4 has finished
+	CPU 0: Dispatched process  3
+[TRACE] tick=30 cpu=0 pid=3 prio=4 pc=0 left=2
+[EXEC] PID=3 PC=0 result=0
+Time slot  31
+[TRACE] tick=31 cpu=0 pid=3 prio=4 pc=1 left=1
+[EXEC] PID=3 PC=1 result=0
+Time slot  32
+	CPU 0: Put process  3 to run queue
+	CPU 0: Dispatched process  3
+[TRACE] tick=32 cpu=0 pid=3 prio=4 pc=2 left=2
+[EXEC] PID=3 PC=2 result=0
+Time slot  33
+[TRACE] tick=33 cpu=0 pid=3 prio=4 pc=3 left=1
+[EXEC] PID=3 PC=3 result=0
+Time slot  34
+	CPU 0: Put process  3 to run queue
+	CPU 0: Dispatched process  3
+[TRACE] tick=34 cpu=0 pid=3 prio=4 pc=4 left=2
+[EXEC] PID=3 PC=4 result=0
+Time slot  35
+[TRACE] tick=35 cpu=0 pid=3 prio=4 pc=5 left=1
+[EXEC] PID=3 PC=5 result=0
+Time slot  36
+	CPU 0: Put process  3 to run queue
+	CPU 0: Dispatched process  3
+[TRACE] tick=36 cpu=0 pid=3 prio=4 pc=6 left=2
+[EXEC] PID=3 PC=6 result=0
+Time slot  37
+	CPU 0: Processed  3 has finished
+	CPU 0: Dispatched process  8
+[TRACE] tick=37 cpu=0 pid=8 prio=0 pc=0 left=2
+[EXEC] PID=8 PC=0 result=0
+Time slot  38
+[TRACE] tick=38 cpu=0 pid=8 prio=0 pc=1 left=1
+[EXEC] PID=8 PC=1 result=0
+Time slot  39
+	CPU 0: Put process  8 to run queue
+	CPU 0: Dispatched process  8
+[TRACE] tick=39 cpu=0 pid=8 prio=0 pc=2 left=2
+[EXEC] PID=8 PC=2 result=0
+Time slot  40
+[TRACE] tick=40 cpu=0 pid=8 prio=0 pc=3 left=1
+[EXEC] PID=8 PC=3 result=0
+Time slot  41
+	CPU 0: Put process  8 to run queue
+	CPU 0: Dispatched process  8
+[TRACE] tick=41 cpu=0 pid=8 prio=0 pc=4 left=2
+[EXEC] PID=8 PC=4 result=0
+Time slot  42
+[TRACE] tick=42 cpu=0 pid=8 prio=0 pc=5 left=1
+[EXEC] PID=8 PC=5 result=0
+Time slot  43
+	CPU 0: Put process  8 to run queue
+	CPU 0: Dispatched process  8
+[TRACE] tick=43 cpu=0 pid=8 prio=0 pc=6 left=2
+[EXEC] PID=8 PC=6 result=0
+Time slot  44
+	CPU 0: Processed  8 has finished
+	CPU 0: Dispatched process  6
+[TRACE] tick=44 cpu=0 pid=6 prio=1 pc=0 left=2
+[EXEC] PID=6 PC=0 result=0
+Time slot  45
+[TRACE] tick=45 cpu=0 pid=6 prio=1 pc=1 left=1
+[EXEC] PID=6 PC=1 result=0
+Time slot  46
+	CPU 0: Put process  6 to run queue
+	CPU 0: Dispatched process  6
+[TRACE] tick=46 cpu=0 pid=6 prio=1 pc=2 left=2
+[EXEC] PID=6 PC=2 result=0
+Time slot  47
+[TRACE] tick=47 cpu=0 pid=6 prio=1 pc=3 left=1
+[EXEC] PID=6 PC=3 result=0
+Time slot  48
+	CPU 0: Put process  6 to run queue
+	CPU 0: Dispatched process  6
+[TRACE] tick=48 cpu=0 pid=6 prio=1 pc=4 left=2
+[EXEC] PID=6 PC=4 result=0
+Time slot  49
+[TRACE] tick=49 cpu=0 pid=6 prio=1 pc=5 left=1
+[EXEC] PID=6 PC=5 result=0
+Time slot  50
+	CPU 0: Put process  6 to run queue
+	CPU 0: Dispatched process  6
+[TRACE] tick=50 cpu=0 pid=6 prio=1 pc=6 left=2
+[EXEC] PID=6 PC=6 result=0
+Time slot  51
+[TRACE] tick=51 cpu=0 pid=6 prio=1 pc=7 left=1
+[EXEC] PID=6 PC=7 result=0
+Time slot  52
+	CPU 0: Put process  6 to run queue
+	CPU 0: Dispatched process  6
+[TRACE] tick=52 cpu=0 pid=6 prio=1 pc=8 left=2
+[EXEC] PID=6 PC=8 result=0
+Time slot  53
+[TRACE] tick=53 cpu=0 pid=6 prio=1 pc=9 left=1
+[EXEC] PID=6 PC=9 result=0
+Time slot  54
+	CPU 0: Put process  6 to run queue
+	CPU 0: Dispatched process  6
+[TRACE] tick=54 cpu=0 pid=6 prio=1 pc=10 left=2
+[EXEC] PID=6 PC=10 result=0
+Time slot  55
+[TRACE] tick=55 cpu=0 pid=6 prio=1 pc=11 left=1
+[EXEC] PID=6 PC=11 result=0
+Time slot  56
+	CPU 0: Put process  6 to run queue
+	CPU 0: Dispatched process  6
+[TRACE] tick=56 cpu=0 pid=6 prio=1 pc=12 left=2
+[EXEC] PID=6 PC=12 result=0
+Time slot  57
+[TRACE] tick=57 cpu=0 pid=6 prio=1 pc=13 left=1
+[EXEC] PID=6 PC=13 result=0
+Time slot  58
+	CPU 0: Put process  6 to run queue
+	CPU 0: Dispatched process  6
+[TRACE] tick=58 cpu=0 pid=6 prio=1 pc=14 left=2
+[EXEC] PID=6 PC=14 result=0
+Time slot  59
+	CPU 0: Processed  6 has finished
+	CPU 0: Dispatched process  5
+[TRACE] tick=59 cpu=0 pid=5 prio=2 pc=0 left=2
+[EXEC] PID=5 PC=0 result=0
+Time slot  60
+[TRACE] tick=60 cpu=0 pid=5 prio=2 pc=1 left=1
+[EXEC] PID=5 PC=1 result=0
+Time slot  61
+	CPU 0: Put process  5 to run queue
+	CPU 0: Dispatched process  7
+[TRACE] tick=61 cpu=0 pid=7 prio=2 pc=0 left=2
+ PDG=00007dc65c014f00 P4g=00007dc654000c20 PUD=00007dc654001c30 PMD=00007dc654002c40
+[EXEC] PID=7 PC=0 result=0
+Time slot  62
+[TRACE] tick=62 cpu=0 pid=7 prio=2 pc=1 left=1
+ PDG=00007dc65c014f00 P4g=00007dc654000c20 PUD=00007dc654001c30 PMD=00007dc654002c40
+[EXEC] PID=7 PC=1 result=0
+Time slot  63
+	CPU 0: Put process  7 to run queue
+	CPU 0: Dispatched process  5
+[TRACE] tick=63 cpu=0 pid=5 prio=2 pc=2 left=2
+[EXEC] PID=5 PC=2 result=0
+Time slot  64
+[TRACE] tick=64 cpu=0 pid=5 prio=2 pc=3 left=1
+[EXEC] PID=5 PC=3 result=0
+Time slot  65
+	CPU 0: Put process  5 to run queue
+	CPU 0: Dispatched process  7
+[TRACE] tick=65 cpu=0 pid=7 prio=2 pc=2 left=2
+libfree:229
+ PDG=00007dc65c014f00 P4g=00007dc654000c20 PUD=00007dc654001c30 PMD=00007dc654002c40
+[EXEC] PID=7 PC=2 result=0
+Time slot  66
+[TRACE] tick=66 cpu=0 pid=7 prio=2 pc=3 left=1
+ PDG=00007dc65c014f00 P4g=00007dc654000c20 PUD=00007dc654001c30 PMD=00007dc654002c40
+[EXEC] PID=7 PC=3 result=0
+Time slot  67
+	CPU 0: Put process  7 to run queue
+	CPU 0: Dispatched process  5
+[TRACE] tick=67 cpu=0 pid=5 prio=2 pc=4 left=2
+[EXEC] PID=5 PC=4 result=0
+Time slot  68
+[TRACE] tick=68 cpu=0 pid=5 prio=2 pc=5 left=1
+[EXEC] PID=5 PC=5 result=0
+Time slot  69
+	CPU 0: Put process  5 to run queue
+	CPU 0: Dispatched process  7
+[TRACE] tick=69 cpu=0 pid=7 prio=2 pc=4 left=2
+libfree:229
+ PDG=00007dc65c014f00 P4g=00007dc654000c20 PUD=00007dc654001c30 PMD=00007dc654002c40
+[EXEC] PID=7 PC=4 result=0
+Time slot  70
+[TRACE] tick=70 cpu=0 pid=7 prio=2 pc=5 left=1
+libfree:229
+ PDG=00007dc65c014f00 P4g=00007dc654000c20 PUD=00007dc654001c30 PMD=00007dc654002c40
+[EXEC] PID=7 PC=5 result=0
+Time slot  71
+	CPU 0: Processed  7 has finished
+	CPU 0: Dispatched process  5
+[TRACE] tick=71 cpu=0 pid=5 prio=2 pc=6 left=2
+[EXEC] PID=5 PC=6 result=0
+Time slot  72
+[TRACE] tick=72 cpu=0 pid=5 prio=2 pc=7 left=1
+[EXEC] PID=5 PC=7 result=0
+Time slot  73
+	CPU 0: Put process  5 to run queue
+	CPU 0: Dispatched process  5
+[TRACE] tick=73 cpu=0 pid=5 prio=2 pc=8 left=2
+[EXEC] PID=5 PC=8 result=0
+Time slot  74
+[TRACE] tick=74 cpu=0 pid=5 prio=2 pc=9 left=1
+[EXEC] PID=5 PC=9 result=0
+Time slot  75
+	CPU 0: Processed  5 has finished
+	CPU 0 stopped
+Clean up dma_rtl simulation

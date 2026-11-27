@@ -1,0 +1,69 @@
+Initialized dma_rtl simulation
+Time slot   0
+ld_routine
+Time slot   1
+	Loaded a process at input/proc/nhan_quota_a, PID: 1 PRIO: 138
+Time slot   2
+	CPU 0: Dispatched process  1
+[TRACE] tick=2 cpu=0 pid=1 prio=138 pc=0 left=1
+[EXEC] PID=1 PC=0 result=0
+	Loaded a process at input/proc/nhan_quota_b, PID: 2 PRIO: 139
+Time slot   3
+	CPU 0: Put process  1 to run queue
+	CPU 0: Dispatched process  1
+[TRACE] tick=3 cpu=0 pid=1 prio=138 pc=1 left=1
+[EXEC] PID=1 PC=1 result=0
+Time slot   4
+	CPU 0: Put process  1 to run queue
+	CPU 0: Dispatched process  2
+[TRACE] tick=4 cpu=0 pid=2 prio=139 pc=0 left=1
+[EXEC] PID=2 PC=0 result=0
+Time slot   5
+	CPU 0: Put process  2 to run queue
+	CPU 0: Dispatched process  1
+[TRACE] tick=5 cpu=0 pid=1 prio=138 pc=2 left=1
+[EXEC] PID=1 PC=2 result=0
+Time slot   6
+	CPU 0: Put process  1 to run queue
+	CPU 0: Dispatched process  1
+[TRACE] tick=6 cpu=0 pid=1 prio=138 pc=3 left=1
+[EXEC] PID=1 PC=3 result=0
+Time slot   7
+	CPU 0: Put process  1 to run queue
+	CPU 0: Dispatched process  2
+[TRACE] tick=7 cpu=0 pid=2 prio=139 pc=1 left=1
+[EXEC] PID=2 PC=1 result=0
+Time slot   8
+	CPU 0: Put process  2 to run queue
+	CPU 0: Dispatched process  1
+[TRACE] tick=8 cpu=0 pid=1 prio=138 pc=4 left=1
+[EXEC] PID=1 PC=4 result=0
+Time slot   9
+	CPU 0: Put process  1 to run queue
+	CPU 0: Dispatched process  1
+[TRACE] tick=9 cpu=0 pid=1 prio=138 pc=5 left=1
+[EXEC] PID=1 PC=5 result=0
+Time slot  10
+	CPU 0: Put process  1 to run queue
+	CPU 0: Dispatched process  2
+[TRACE] tick=10 cpu=0 pid=2 prio=139 pc=2 left=1
+[EXEC] PID=2 PC=2 result=0
+Time slot  11
+	CPU 0: Put process  2 to run queue
+	CPU 0: Dispatched process  1
+[TRACE] tick=11 cpu=0 pid=1 prio=138 pc=6 left=1
+[EXEC] PID=1 PC=6 result=0
+Time slot  12
+	CPU 0: Put process  1 to run queue
+	CPU 0: Dispatched process  1
+[TRACE] tick=12 cpu=0 pid=1 prio=138 pc=7 left=1
+[EXEC] PID=1 PC=7 result=0
+Time slot  13
+	CPU 0: Processed  1 has finished
+	CPU 0: Dispatched process  2
+[TRACE] tick=13 cpu=0 pid=2 prio=139 pc=3 left=1
+[EXEC] PID=2 PC=3 result=0
+Time slot  14
+	CPU 0: Processed  2 has finished
+	CPU 0 stopped
+Clean up dma_rtl simulation

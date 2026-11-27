@@ -132,6 +132,9 @@ struct framephy_struct {
 
    /* Owning address space for an allocated frame; NULL means unowned. */
    struct mm_struct* owner;
+
+   /* Reference count of active DMA pins protecting this frame from swap/free. */
+   unsigned int pin_count;
 };
 
 struct memphy_struct {

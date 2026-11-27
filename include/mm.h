@@ -183,8 +183,16 @@ int MEMPHY_get_freefp_range_owned(struct memphy_struct *mp, int page_count,
                                   struct mm_struct *owner);
 int MEMPHY_put_freefp_range(struct memphy_struct *mp, addr_t first_fpn,
                             int page_count);
+struct dma_segment_t;
+
 int MEMPHY_frame_owned(struct memphy_struct *mp, addr_t fpn,
                        struct mm_struct *owner);
+int MEMPHY_pin_frame(struct memphy_struct *mp, addr_t fpn);
+int MEMPHY_unpin_frame(struct memphy_struct *mp, addr_t fpn);
+int MEMPHY_is_pinned(struct memphy_struct *mp, addr_t fpn);
+int libmem_dma_unpin_segments(struct memphy_struct *mram,
+                              const struct dma_segment_t *segments,
+                              size_t count);
 int MEMPHY_release_owner(struct memphy_struct *mp, struct mm_struct *owner);
 int MEMPHY_read(struct memphy_struct * mp, addr_t addr, BYTE *value);
 int MEMPHY_write(struct memphy_struct * mp, addr_t addr, BYTE data);

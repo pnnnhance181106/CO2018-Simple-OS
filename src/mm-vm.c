@@ -53,7 +53,8 @@ int __mm_swap_page(struct pcb_t *caller, addr_t vicfpn , addr_t swpfpn)
     mswp = caller->krnl->active_mswp;
     if (mram == NULL || mswp == NULL ||
         !MEMPHY_frame_owned(mram, vicfpn, caller->mm) ||
-        !MEMPHY_frame_owned(mswp, swpfpn, caller->mm))
+        !MEMPHY_frame_owned(mswp, swpfpn, caller->mm) ||
+        MEMPHY_is_pinned(mram, vicfpn))
       return -1;
 
     return __swap_cp_page(mram, vicfpn, mswp, swpfpn);

@@ -226,7 +226,6 @@ int libfree(struct pcb_t *proc, uint32_t reg_index)
   {
     return -1;
   }
-printf("%s:%d\n",__func__,__LINE__);
 #ifdef IODUMP
   /* TODO dump IO content (if needed) */
 #ifdef PAGETBL_DUMP
@@ -318,6 +317,25 @@ static void requeue_skipped_pages(struct mm_struct *mm, struct pgn_t *skipped)
   *tail = skipped;
 }
 
+/* Restore a popped victim page right ahead of skipped_head at the tail of FIFO
+ * so error paths preserve exact FIFO age ordering. */
+static int requeue_victim_and_skipped(struct mm_struct *mm, addr_t pgn,
+                                      struct pgn_t *skipped_head)
+{
+  struct pgn_t *node = (struct pgn_t *)malloc(sizeof(*node));
+
+  if (node != NULL)
+  {
+    node->pgn = pgn;
+    node->pg_next = skipped_head;
+    requeue_skipped_pages(mm, node);
+    return 0;
+  }
+
+  requeue_skipped_pages(mm, skipped_head);
+  return enqueue_resident_page(mm, pgn);
+}
+
 static int swap_out_one_locked(struct pcb_t *caller)
 {
   struct mm_struct *mm;
@@ -350,8 +368,7 @@ static int swap_out_one_locked(struct pcb_t *caller)
       struct pgn_t *node = (struct pgn_t *)malloc(sizeof(*node));
       if (node == NULL)
       {
-        requeue_skipped_pages(mm, skipped_head);
-        enqueue_resident_page(mm, pgn);
+        requeue_victim_and_skipped(mm, pgn, skipped_head);
         return -1;
       }
       node->pgn = pgn;
@@ -361,8 +378,7 @@ static int swap_out_one_locked(struct pcb_t *caller)
     }
     if (MEMPHY_get_freefp_owned(mswp, &swpfpn, mm) != 0)
     {
-      requeue_skipped_pages(mm, skipped_head);
-      if (enqueue_resident_page(mm, pgn) != 0)
+      if (requeue_victim_and_skipped(mm, pgn, skipped_head) != 0)
         fprintf(stderr, "[ERROR] swap-out: unable to requeue victim page\n");
       return -1;
     }
@@ -372,22 +388,20 @@ static int swap_out_one_locked(struct pcb_t *caller)
         __swap_cp_page(mram, fpn, mswp, swpfpn) != 0 ||
         pte_set_swap(caller, pgn, (int)swpid, swpfpn) != 0)
     {
-      requeue_skipped_pages(mm, skipped_head);
       if (MEMPHY_put_freefp(mswp, swpfpn) != 0)
         fprintf(stderr, "[ERROR] swap-out: failed to return swap frame\n");
-      if (enqueue_resident_page(mm, pgn) != 0)
+      if (requeue_victim_and_skipped(mm, pgn, skipped_head) != 0)
         fprintf(stderr, "[ERROR] swap-out: unable to requeue victim page\n");
       return -1;
     }
 
     if (MEMPHY_put_freefp(mram, fpn) != 0)
     {
-      requeue_skipped_pages(mm, skipped_head);
       if (pte_set_fpn(mm, pgn, fpn, caller) != 0)
         fprintf(stderr, "[ERROR] swap-out: failed to restore victim PTE\n");
       if (MEMPHY_put_freefp(mswp, swpfpn) != 0)
         fprintf(stderr, "[ERROR] swap-out: failed to return swap frame\n");
-      if (enqueue_resident_page(mm, pgn) != 0)
+      if (requeue_victim_and_skipped(mm, pgn, skipped_head) != 0)
         fprintf(stderr, "[ERROR] swap-out: unable to requeue victim page\n");
       return -1;
     }
@@ -907,6 +921,25 @@ int libmem_dma_unpin_segments(
 
 int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t offset, uint32_t size)
 {
+#ifndef MM64
+  (void)caller;
+  (void)src;
+  (void)dst;
+  (void)offset;
+  (void)size;
+  return -1;
+#else
+  struct mm_struct *kernel_mm;
+  struct vm_rg_struct *src_rg;
+  struct vm_rg_struct *dst_rg;
+  struct vm_area_struct *dst_vma;
+  addr_t src_len, dst_len, src_addr;
+  uint64_t src_va, dst_va, remaining;
+  uint64_t page_size = PAGING64_PAGESZ;
+  struct dma_segment_t *segments = NULL;
+  size_t count = 0;
+  size_t capacity = 0;
+
   /* Validate DMA request */
   if (caller == NULL ||
       caller->mm == NULL ||
@@ -920,44 +953,45 @@ int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t
     return -1;
   }
 
-  /* Get source region from user memory */
-  struct vm_rg_struct *src_rg =
-      &caller->mm->symrgtbl[src];
-
-  /* Get destination region from kernel memory */
-  struct vm_rg_struct *dst_rg =
-      &caller->krnl->mm->symrgtbl[dst];
-
-  /* Validate allocated memory regions */
-  if (src_rg->rg_start >= src_rg->rg_end ||
-      dst_rg->rg_start >= dst_rg->rg_end)
-  {
-    return -1;
-  }
-
-  /* Check DMA copy bounds */
-  addr_t src_len = src_rg->rg_end - src_rg->rg_start;
-  addr_t dst_len = dst_rg->rg_end - dst_rg->rg_start;
-
-  if (offset > src_len || offset > dst_len ||
-      size > src_len - offset ||
-      size > dst_len - offset)
-  {
-    return -1;
-  }
-
-  /* Build physical DMA segments across page boundaries while pinning frames. */
-  uint64_t src_va = (uint64_t)src_rg->rg_start + offset;
-  uint64_t dst_va = (uint64_t)dst_rg->rg_start + offset;
-  uint64_t remaining = size;
-  uint64_t page_size = PAGING64_PAGESZ;
-
-  struct dma_segment_t *segments = NULL;
-  size_t count = 0;
-  size_t capacity = 0;
-
+  kernel_mm = caller->krnl->mm;
+  pthread_mutex_lock(&mmvm_lock);
+  pthread_mutex_lock(&kmm_lock);
   pthread_mutex_lock(&pager_lock);
 
+  /* Get source region from user memory and destination region from kernel memory */
+  src_rg = get_symrg_byid(caller->mm, (int)src);
+  dst_rg = get_symrg_byid(kernel_mm, (int)dst);
+  if (src_rg == NULL || dst_rg == NULL ||
+      src_rg->rg_start >= src_rg->rg_end ||
+      dst_rg->rg_start >= dst_rg->rg_end)
+    goto dma_fail_locked;
+
+  /* Check DMA copy bounds and VMA / user-kernel address validity */
+  src_len = src_rg->rg_end - src_rg->rg_start;
+  dst_len = dst_rg->rg_end - dst_rg->rg_start;
+  if ((addr_t)offset > src_len || (addr_t)offset > dst_len ||
+      (addr_t)size > src_len - offset ||
+      (addr_t)size > dst_len - offset ||
+      get_user_region_address(caller, src_rg->vmaid, (int)src,
+                              offset, &src_addr) != 0)
+    goto dma_fail_locked;
+
+  dst_vma = get_vma_by_num(kernel_mm, dst_rg->vmaid);
+  if (dst_vma == NULL || dst_rg->rg_start < dst_vma->vm_start ||
+      dst_rg->rg_end > dst_vma->vm_end ||
+      !paging64_is_kernel_addr(dst_rg->rg_start) ||
+      !paging64_is_kernel_addr(dst_rg->rg_end - 1))
+    goto dma_fail_locked;
+
+  src_va = (uint64_t)src_addr;
+  dst_va = (uint64_t)dst_rg->rg_start + offset;
+  if (!paging64_is_kernel_addr(dst_va) ||
+      !paging64_is_kernel_addr(dst_va + size - 1))
+    goto dma_fail_locked;
+
+  remaining = size;
+
+  /* Build physical DMA segments across page boundaries while pinning frames. */
   while (remaining > 0)
   {
     uint64_t src_pa = 0;
@@ -971,7 +1005,7 @@ int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t
     if (mm64_translate(caller->mm, src_va, 1, &src_pa) != 0)
       goto dma_fail_locked;
 
-    if (mm64_translate(caller->krnl->mm, dst_va, 0, &dst_pa) != 0)
+    if (mm64_translate(kernel_mm, dst_va, 0, &dst_pa) != 0)
       goto dma_fail_locked;
 
     uint64_t src_available =
@@ -1019,6 +1053,9 @@ int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t
 
     src_fpn = (addr_t)(src_pa / page_size);
     dst_fpn = (addr_t)(dst_pa / page_size);
+    if (!MEMPHY_frame_owned(caller->krnl->mram, src_fpn, caller->mm) ||
+        !MEMPHY_frame_owned(caller->krnl->mram, dst_fpn, kernel_mm))
+      goto dma_fail_locked;
     if (MEMPHY_pin_frame(caller->krnl->mram, src_fpn) != 0)
       goto dma_fail_locked;
     if (MEMPHY_pin_frame(caller->krnl->mram, dst_fpn) != 0)
@@ -1038,6 +1075,8 @@ int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t
   }
 
   pthread_mutex_unlock(&pager_lock);
+  pthread_mutex_unlock(&kmm_lock);
+  pthread_mutex_unlock(&mmvm_lock);
 
   /* Submit all segments as one logical DMA request; worker releases pins on completion. */
   int result = dma_submit_segments(caller, segments, count);
@@ -1049,9 +1088,13 @@ int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t
 
 dma_fail_locked:
   pthread_mutex_unlock(&pager_lock);
-  libmem_dma_unpin_segments(caller->krnl->mram, segments, count);
+  pthread_mutex_unlock(&kmm_lock);
+  pthread_mutex_unlock(&mmvm_lock);
+  if (count > 0)
+    libmem_dma_unpin_segments(caller->krnl->mram, segments, count);
   free(segments);
   return -1;
+#endif
 }
 
 int libkmem_copy_from_user(struct pcb_t *caller, uint32_t source, uint32_t destination, uint32_t offset, uint32_t size)
@@ -1414,9 +1457,14 @@ int free_pcb_memph(struct pcb_t *caller)
     ret = -1;
   else
   {
+    /* Release RAM first; if any frame is still pinned, abort teardown before
+     * touching swap frames or freeing mm structures. */
     if (caller->krnl->mram != NULL &&
         MEMPHY_release_owner(caller->krnl->mram, mm) < 0)
+    {
       ret = -1;
+      goto out_unlock;
+    }
 
     if (caller->krnl->mswp != NULL)
     {
@@ -1441,6 +1489,9 @@ int free_pcb_memph(struct pcb_t *caller)
              MEMPHY_release_owner(caller->krnl->active_mswp, mm) < 0)
       ret = -1;
   }
+
+  if (ret != 0)
+    goto out_unlock;
 
 #ifdef MM64
   mm64_free_tables(mm);
@@ -1473,6 +1524,7 @@ int free_pcb_memph(struct pcb_t *caller)
   }
   mm->mmap = NULL;
 
+out_unlock:
 #ifdef MM64
   pthread_mutex_unlock(&pager_lock);
 #endif

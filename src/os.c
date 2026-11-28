@@ -241,6 +241,9 @@ static void * cpu_routine(void * args) {
             "[ERROR] Failed to release memory for process %u\n",
             proc->pid);
     atomic_store(&instruction_failed, 1);
+
+    /* Fail safely: PCB may still be referenced by DMA or Memory. */
+    exit(EXIT_FAILURE);
 }
 
      pthread_mutex_lock(&lifecycle_lock);

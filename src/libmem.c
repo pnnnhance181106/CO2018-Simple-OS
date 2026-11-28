@@ -878,21 +878,31 @@ fail:
  *@offset: memory offset
  *@size: copied data size
  */
-int libmem_dma_unpin_segments(struct memphy_struct *mram,
-                              const struct dma_segment_t *segments,
-                              size_t count)
+int libmem_dma_unpin_segments(
+    struct memphy_struct *mram,
+    const struct dma_segment_t *segments,
+    size_t count)
 {
-  size_t i;
+    if (mram == NULL || segments == NULL)
+        return -1;
 
-  if (mram == NULL || segments == NULL)
-    return -1;
+    int result = 0;
 
-  for (i = 0; i < count; i++)
-  {
-    MEMPHY_unpin_frame(mram, (addr_t)(segments[i].source / PAGING64_PAGESZ));
-    MEMPHY_unpin_frame(mram, (addr_t)(segments[i].destination / PAGING64_PAGESZ));
-  }
-  return 0;
+    for (size_t i = 0; i < count; i++)
+    {
+        addr_t src_fpn =
+            (addr_t)(segments[i].source / PAGING64_PAGESZ);
+        addr_t dst_fpn =
+            (addr_t)(segments[i].destination / PAGING64_PAGESZ);
+
+        if (MEMPHY_unpin_frame(mram, src_fpn) != 0)
+            result = -1;
+
+        if (MEMPHY_unpin_frame(mram, dst_fpn) != 0)
+            result = -1;
+    }
+
+    return result;
 }
 
 int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t offset, uint32_t size)

@@ -38,6 +38,7 @@ struct dma_request_t {
     struct dma_request_t *next;
     struct dma_segment_t *segments;
     size_t segment_count;
+    int frames_pinned;
 };
 struct dma_queue_t{
     struct dma_request_t *head;

@@ -91,10 +91,11 @@ static void dma_request_completed(
     }
 }
 
-int dma_submit_segments(
+static int dma_submit_segments_internal(
     struct pcb_t *caller,
     const struct dma_segment_t *segments,
-    size_t count)
+    size_t count,
+    int frames_pinned)
 {
     if (caller == NULL || segments == NULL ||
         count == 0 ||
@@ -124,6 +125,7 @@ int dma_submit_segments(
 
     req->caller = caller;
     req->segment_count = count;
+    req->frames_pinned = frames_pinned;
 
     /* Keep legacy fields for compatibility */
     req->source = segments[0].source;
@@ -159,6 +161,15 @@ int dma_submit_segments(
     return 0;
 }
 
+int dma_submit_segments(
+    struct pcb_t *caller,
+    const struct dma_segment_t *segments,
+    size_t count)
+{
+    return dma_submit_segments_internal(
+        caller, segments, count, 1);
+}
+
 /* Compatibility wrapper for a single physical segment */
 int dma_submit(
     struct pcb_t *caller,
@@ -172,7 +183,7 @@ int dma_submit(
         .length = length
     };
 
-    return dma_submit_segments(caller, &segment, 1);
+    return dma_submit_segments_internal(caller, &segment, 1, 0);
 }
 #ifdef MM_PAGING
 static unsigned long memramsz;
@@ -505,6 +516,20 @@ static void *co_processor(void *arg)
                             req->segment_count);
                     break;
                 }
+            }
+        }
+
+        /* Release pinned frames before waking the process */
+        if (req->frames_pinned)
+        {
+            if (libmem_dma_unpin_segments(
+                    os.mram,
+                    req->segments,
+                    req->segment_count) != 0)
+            {
+                fprintf(stderr,
+                        "[DMA] Failed to release pinned frames\n");
+                result = -1;
             }
         }
 

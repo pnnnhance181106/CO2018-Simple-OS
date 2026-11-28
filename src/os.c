@@ -246,6 +246,21 @@ static void * cpu_routine(void * args) {
     exit(EXIT_FAILURE);
 }
 
+    /* Free PCB-owned allocations only after memory cleanup succeeds. */
+#ifdef MM_PAGING
+    free(proc->mm);
+    proc->mm = NULL;
+#endif
+
+    if (proc->code != NULL) {
+        free(proc->code->text);
+        free(proc->code);
+        proc->code = NULL;
+    }
+
+    free(proc->page_table);
+    proc->page_table = NULL;
+
      pthread_mutex_lock(&lifecycle_lock);
 
      live_processes--;

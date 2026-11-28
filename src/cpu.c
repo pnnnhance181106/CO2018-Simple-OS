@@ -113,7 +113,19 @@ switch (ins.opcode)
 		break;
 	case READ:
 #ifdef MM_PAGING
-		stat = libread(proc, ins.arg_0, ins.arg_1, (uint32_t*) &ins.arg_2);
+        /* READ destination is an index into the PCB registers. */
+        if (ins.arg_2 >= sizeof(proc->regs) / sizeof(proc->regs[0])) {
+            stat = -1;
+            break;
+        }
+
+        {
+            uint32_t value = 0;
+            stat = libread(proc, ins.arg_0, ins.arg_1, &value);
+
+            if (stat == 0)
+                proc->regs[ins.arg_2] = (addr_t)value;
+        }
 #else
 		stat = cpu_mem_read(proc, ins.arg_0, ins.arg_1, ins.arg_2);
 #endif

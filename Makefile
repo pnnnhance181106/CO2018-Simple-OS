@@ -152,6 +152,15 @@ test-mm64: $(OBJ)
 		-o $(OBJ)/test_mm64
 	./$(OBJ)/test_mm64
 
+.PHONY: example-paging64
+example-paging64: $(OBJ)
+	$(CC) $(INC) -std=gnu11 -g -DMM64 -ffunction-sections -fdata-sections \
+		src/mm64.c src/mm-vm.c src/mm-memphy.c src/libmem.c src/sysbus.c \
+		tests/dma_stub.c tests/example_paging64.c \
+		-Wl,--gc-sections $(LIB) \
+		-o $(OBJ)/example_paging64
+	./$(OBJ)/example_paging64
+
 # System Calls + synchronization regression suite (Phuoc).
 # These unit tests use mocks for selected memory handlers. They do not
 # replace the real OS DMA integration tests or the team's MM64 tests.

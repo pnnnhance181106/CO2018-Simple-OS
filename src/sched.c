@@ -60,6 +60,18 @@ void remove_proc(struct pcb_t *proc) {
 	pthread_mutex_unlock(&queue_lock);
 }
 
+static void check_mlq_prio(const struct pcb_t *proc) {
+	if (proc == NULL) {
+		fprintf(stderr, "[Scheduler] PCB is NULL\n");
+		exit(EXIT_FAILURE);
+	}
+
+	if (proc->prio >= MAX_PRIO) {
+		fprintf(stderr, "[Scheduler] PID %lu: invalid priority %lu (expected 0..%d)\n", (unsigned long)proc->pid, (unsigned long)proc->prio, MAX_PRIO-1);
+		exit(EXIT_FAILURE);
+	}
+}
+
 #ifdef MLQ_SCHED
 /* 
  *  Stateful design for routine calling
@@ -112,7 +124,7 @@ struct pcb_t *get_mlq_proc(void)
 //nhan con tro pcb cua proc vua het time slice, dua lai vao ready queue
 void put_mlq_proc(struct pcb_t * proc) {
 	pthread_mutex_lock(&queue_lock);
-	
+	check_mlq_prio(proc);
 	proc->krnl->ready_queue = &ready_queue; //truy cap truong ready queue cua kernel
 	proc->krnl->mlq_ready_queue = mlq_ready_queue; //truy cap hang doi uu tien
 	proc->krnl->running_list = &running_list; //truy cap cac proc dang chay
@@ -124,6 +136,7 @@ void put_mlq_proc(struct pcb_t * proc) {
 
 void add_mlq_proc(struct pcb_t * proc) {
 	pthread_mutex_lock(&queue_lock);
+	check_mlq_prio(proc);
 
 	proc->krnl->ready_queue = &ready_queue;
 	proc->krnl->mlq_ready_queue = mlq_ready_queue;

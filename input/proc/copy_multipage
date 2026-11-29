@@ -1,0 +1,18 @@
+1 17
+alloc 9000 1
+alloc 9000 3
+kmalloc 9000 2
+write 11 1 0
+write 22 1 4095
+write 33 1 4096
+write 44 1 8191
+write 55 1 8192
+write 66 1 8999
+copy_from_user 1 2 0 9000
+copy_to_user 2 3 0 9000
+read 3 0 0
+read 3 4095 0
+read 3 4096 0
+read 3 8191 0
+read 3 8192 0
+read 3 8999 0

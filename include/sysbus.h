@@ -42,7 +42,11 @@ size_t memory_bank_get_size(void);
 
 // Check if memory bank is initialized
 int memory_bank_is_available(void);
+// Attach the physical RAM of Simple OS to DMA system bus
+int sysbus_attach_ram(void *storage, size_t size_bytes);
 
+// Detach physical RAM without freeing its storage
+void sysbus_detach_ram(void);
 // DPI Callback: Called from RTL when DMA read access
 int dpi_bank_read32_legacy(long long offset);
 
@@ -51,6 +55,7 @@ int dpi_bank_write32_legacy(long long offset, int value);
 
 // DPI Callback: Called from RTL when DMA transfer completes
 void dma_done_callback(void);
+uint64_t dma_done_event_count(void);
 #ifdef __cplusplus
 }
 #endif

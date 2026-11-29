@@ -1,0 +1,7 @@
+1 6
+alloc 9000 1
+kmalloc 9000 2
+write 17 1 0
+write 34 1 4096
+write 51 1 8192
+dma_memcpy 1 2 0 9001

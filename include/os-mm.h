@@ -130,8 +130,11 @@ struct framephy_struct {
    addr_t fpn;
    struct framephy_struct *fp_next;
 
-   /* Resereed for tracking allocated framed */
+   /* Owning address space for an allocated frame; NULL means unowned. */
    struct mm_struct* owner;
+
+   /* Reference count of active DMA pins protecting this frame from swap/free. */
+   unsigned int pin_count;
 };
 
 struct memphy_struct {
@@ -143,7 +146,7 @@ struct memphy_struct {
    int rdmflg;
    int cursor;
 
-   /* Management structure */
+   /* Free and allocated frame lists, protected by the MEMPHY frame lock. */
    struct framephy_struct *free_fp_list;
    struct framephy_struct *used_fp_list;
 };

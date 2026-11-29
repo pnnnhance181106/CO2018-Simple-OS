@@ -1,5 +1,5 @@
-#ifndef QUEUE_H
-#define QUEUE_H
+#ifndef OSSIM_SCHED_H
+#define OSSIM_SCHED_H
 
 #include "common.h"
 
@@ -17,6 +17,7 @@ int queue_empty(void);
 
 void init_scheduler(void);
 void finish_scheduler(void);
+static void check_mlq_prio(const struct pcb_t *proc);
 
 /* Get the next process from ready queue */
 struct pcb_t * get_proc(void);
@@ -26,7 +27,7 @@ void put_proc(struct pcb_t * proc);
 
 /* Add a new process to ready queue */
 void add_proc(struct pcb_t * proc);
-
+void remove_proc(struct pcb_t *proc);
 #ifdef __cplusplus
 }
 #endif

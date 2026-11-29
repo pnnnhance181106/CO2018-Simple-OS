@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 
 // DMA RTL simulation structures
 static Vdma_top* top = nullptr;
@@ -25,13 +26,15 @@ static VerilatedVcdC* tracer = nullptr;
 
 static bool is_tracing = false;
 static uint64_t sim_time = 0;
+static std::mutex dma_simulation_mutex;
 
 /**
  * rtl_dma_init_simulation - Initialize the RTL simulation for DMA
  */
 extern "C" int rtl_dma_init_simulation(void) {
+    std::lock_guard<std::mutex> lock(dma_simulation_mutex);
     if (top) return 0;
-    if (context) return 0;
+    if (context) return -1;
     
     context = new VerilatedContext;
     const char* args[] = {};
@@ -53,6 +56,7 @@ extern "C" int rtl_dma_init_simulation(void) {
  * rtl_dma_cleanup_simulation - Cleanup the RTL simulation for DMA
  */
 extern "C" void rtl_dma_cleanup_simulation(void) {
+    std::lock_guard<std::mutex> lock(dma_simulation_mutex);
     if (tracer) {
         tracer->close();
         delete tracer;
@@ -78,6 +82,7 @@ extern "C" void rtl_dma_cleanup_simulation(void) {
  * length: number of bytes to copy
  */
 extern "C" int dpi_rtl_dma_copy(uint64_t source, uint64_t destination, uint64_t length) {
+    std::lock_guard<std::mutex> lock(dma_simulation_mutex);
     if (!top) {
         printf("Cannot perform DMA copy: RTL simulation not initialized\n");
         return -1;
@@ -88,6 +93,8 @@ extern "C" int dpi_rtl_dma_copy(uint64_t source, uint64_t destination, uint64_t 
     //       (unsigned long long) destination,
     //       (unsigned long long) length);
     
+    const uint64_t irq_before = dma_done_event_count();
+
     // Reset
     top->clk = 0;
     top->rst_n = 0;
@@ -145,7 +152,18 @@ extern "C" int dpi_rtl_dma_copy(uint64_t source, uint64_t destination, uint64_t 
     
     //printf("RTL DMA Copy: Completed in %d cycles, ch_done=%d\n", cycle, (int)top->ch_done);
 
-    return top->ch_done ? 0 : -1;
+    const uint64_t irq_after = dma_done_event_count();
+
+    if (!top->ch_done || irq_after != irq_before + 1) {
+        fprintf(stderr,
+                "[DMA IRQ] completion missing or unexpected: done=%u, events=%llu\n",
+                (unsigned)top->ch_done,
+                (unsigned long long)(irq_after - irq_before));
+        return -1;
+    }
+
+    printf("[DMA IRQ] completion acknowledged\n");
+    return 0;
 }
 
 
@@ -153,6 +171,7 @@ extern "C" int dpi_rtl_dma_copy(uint64_t source, uint64_t destination, uint64_t 
  * dpi_rtl_dma_is_available - Check if RTL DMA is available
  */
 extern "C" int dpi_rtl_dma_is_available(void) {
+    std::lock_guard<std::mutex> lock(dma_simulation_mutex);
     return top != nullptr;
 }
 

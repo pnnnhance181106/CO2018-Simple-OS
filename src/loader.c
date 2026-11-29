@@ -100,7 +100,6 @@ struct pcb_t * load(const char * path) {
 		case DMA_MEMCPY:
 		case COPY_FROM_USER:
 		case COPY_TO_USER:
-		case SYSCALL:
 			fgets(buf, sizeof(buf), file);
 			sscanf(buf, "" FORMAT_ARG " " FORMAT_ARG " " FORMAT_ARG " " FORMAT_ARG "",
 			           &proc->code->text[i].arg_0,
@@ -109,11 +108,25 @@ struct pcb_t * load(const char * path) {
 			           &proc->code->text[i].arg_3
 			);
 			break;
+		case SYSCALL: {
+			/* Optional operands default to zero, never uninitialized data. */
+			struct inst_t *ins = &proc->code->text[i];
+			ins->arg_0 = ins->arg_1 = ins->arg_2 = ins->arg_3 = 0;
+			if (fgets(buf, sizeof(buf), file) == NULL ||
+			    sscanf(buf, FORMAT_ARG " " FORMAT_ARG " " FORMAT_ARG " " FORMAT_ARG,
+			           &ins->arg_0, &ins->arg_1, &ins->arg_2, &ins->arg_3) < 1 ||
+			    ins->arg_0 > UINT32_MAX) {
+				fprintf(stderr, "Invalid syscall instruction in %s\n", path);
+				exit(EXIT_FAILURE);
+			}
+			break;
+		}
 		default:
 			printf("Opcode: %s\n", opcode);
 			exit(1);
 		}
 	}
+	fclose(file);
 	return proc;
 }
 

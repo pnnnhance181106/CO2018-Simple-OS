@@ -59,6 +59,7 @@ void remove_proc(struct pcb_t *proc) {
 	purgequeue(&running_list, proc);
 	pthread_mutex_unlock(&queue_lock);
 }
+#ifdef MLQ_SCHED
 
 static void check_mlq_prio(const struct pcb_t *proc) {
 	if (proc == NULL) {
@@ -72,7 +73,13 @@ static void check_mlq_prio(const struct pcb_t *proc) {
 	}
 }
 
-#ifdef MLQ_SCHED
+static void check_queue_capacity(const struct queue_t *queue, const char *name) {
+	if (queue->size >= MAX_QUEUE_SIZE) {
+		fprintf(stderr, "[Scheduler] %s is full (capacity %d)\n", name, MAX_QUEUE_SIZE);
+		exit(EXIT_FAILURE);
+	}
+}
+
 /* 
  *  Stateful design for routine calling
  *  based on the priority and our MLQ policy
@@ -99,6 +106,7 @@ struct pcb_t *get_mlq_proc(void)
         for (int checked = 0; checked < 2 * MAX_PRIO; checked++) {
                 if (!empty(&mlq_ready_queue[curr_prio]) &&
                     slot[curr_prio] > 0) {
+						check_queue_capacity(&running_list, "running_list");
                         proc = dequeue(&mlq_ready_queue[curr_prio]);
 
                         if (proc != NULL) {
@@ -125,6 +133,8 @@ struct pcb_t *get_mlq_proc(void)
 void put_mlq_proc(struct pcb_t * proc) {
 	pthread_mutex_lock(&queue_lock);
 	check_mlq_prio(proc);
+	check_queue_capacity(&mlq_ready_queue[proc->prio], "MLQ ready queue");
+
 	proc->krnl->ready_queue = &ready_queue; //truy cap truong ready queue cua kernel
 	proc->krnl->mlq_ready_queue = mlq_ready_queue; //truy cap hang doi uu tien
 	proc->krnl->running_list = &running_list; //truy cap cac proc dang chay
@@ -137,7 +147,7 @@ void put_mlq_proc(struct pcb_t * proc) {
 void add_mlq_proc(struct pcb_t * proc) {
 	pthread_mutex_lock(&queue_lock);
 	check_mlq_prio(proc);
-
+	check_queue_capacity(&mlq_ready_queue[proc->prio], "MLQ ready queue");
 	proc->krnl->ready_queue = &ready_queue;
 	proc->krnl->mlq_ready_queue = mlq_ready_queue;
 	proc->krnl->running_list = &running_list;

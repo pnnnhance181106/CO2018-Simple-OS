@@ -17,7 +17,8 @@ int queue_empty(void);
 
 void init_scheduler(void);
 void finish_scheduler(void);
-static void check_mlq_prio(const struct pcb_t *proc);
+void check_mlq_prio(const struct pcb_t *proc);
+void check_queue_capacity(const struct queue_t *queue, const char *name);
 
 /* Get the next process from ready queue */
 struct pcb_t * get_proc(void);
